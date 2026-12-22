@@ -1,0 +1,13 @@
+{
+  "dependencies": {
+    "@neon/config": "^1.18.2",
+    "@neon/env": "^2.1.31"
+  },
+  "scripts": {
+    "build": "npm --prefix frontend run build",
+    "lint": "npm --prefix frontend run lint",
+    "test": "cd backend && ..\\.venv\\Scripts\\python.exe -m pytest -q",
+    "start": "npm --prefix frontend run dev",
+    "start:backend": ".\\.venv\\Scripts\\python.exe -m uvicorn app.main:app --app-dir backend --host 127.0.0.1 --port 8000 --reload"
+  }
+}

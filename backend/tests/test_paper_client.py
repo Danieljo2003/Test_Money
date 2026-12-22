@@ -1,0 +1,692 @@
+import asyncio
+from types import SimpleNamespace
+from datetime import datetime, timedelta, timezone
+
+import httpx
+import pytest
+
+from app.brokers.alpaca.client import (
+    AlpacaConnectionError,
+    AlpacaPaperClient,
+)
+from app.analysis.indicators import calculate_indicators
+from app.core.config import Settings
+from app.main import app
+
+
+def valid_settings() -> Settings:
+    return Settings(
+        ALPACA_API_KEY="PKTEST",
+        ALPACA_SECRET_KEY="SKTEST",
+        APCA_API_BASE_URL="https://paper-api.alpaca.markets",
+        TRADING_MODE="paper",
+    )
+
+
+def patch_paper_trading_client(mocker):
+    mock_client = mocker.patch(
+        "app.brokers.alpaca.client.TradingClient",
+        autospec=True,
+    )
+    mock_client.return_value._sandbox = True
+    mock_client.return_value._base_url = SimpleNamespace(
+        value="https://paper-api.alpaca.markets"
+    )
+    return mock_client
+
+
+def test_live_trading_mode_is_rejected():
+    with pytest.raises(ValueError):
+        Settings(
+            ALPACA_API_KEY="PKTEST",
+            ALPACA_SECRET_KEY="SKTEST",
+            APCA_API_BASE_URL="https://paper-api.alpaca.markets",
+            TRADING_MODE="live",
+        )
+
+
+def test_live_endpoint_is_rejected():
+    with pytest.raises(ValueError):
+        Settings(
+            ALPACA_API_KEY="PKTEST",
+            ALPACA_SECRET_KEY="SKTEST",
+            APCA_API_BASE_URL="https://api.alpaca.markets",
+            TRADING_MODE="paper",
+        )
+
+
+def test_paper_endpoint_with_v2_path_is_accepted():
+    settings = Settings(
+        ALPACA_API_KEY="PKTEST",
+        ALPACA_SECRET_KEY="SKTEST",
+        APCA_API_BASE_URL="https://paper-api.alpaca.markets/v2",
+        TRADING_MODE="paper",
+    )
+
+    assert settings.apca_api_base_url == "https://paper-api.alpaca.markets/v2"
+
+
+def test_missing_credentials_are_rejected(mocker):
+    mocker.patch(
+        "app.brokers.alpaca.client.TradingClient",
+        autospec=True,
+    )
+    mocker.patch(
+        "app.brokers.alpaca.client.StockHistoricalDataClient",
+        autospec=True,
+    )
+    settings = Settings(
+        ALPACA_API_KEY="",
+        ALPACA_SECRET_KEY="",
+        APCA_API_BASE_URL="https://paper-api.alpaca.markets",
+        TRADING_MODE="paper",
+    )
+
+    with pytest.raises(AlpacaConnectionError, match="Faltan"):
+        AlpacaPaperClient(settings)
+
+
+def test_account_snapshot_is_read_only(mocker):
+    mock_trading_client = patch_paper_trading_client(mocker)
+    mock_trading_client.return_value.get_account.return_value = SimpleNamespace(
+        account_number="PA123",
+        status="ACTIVE",
+        currency="USD",
+        cash="10000",
+        equity="10500",
+        last_equity="10000",
+        buying_power="20000",
+        pattern_day_trader=False,
+        trading_blocked=False,
+        account_blocked=False,
+        shorting_enabled=True,
+    )
+
+    client = AlpacaPaperClient(valid_settings())
+    snapshot = client.get_account_snapshot()
+
+    assert snapshot.cash == 10000
+    assert snapshot.status == "ACTIVE"
+    assert snapshot.equity == 10500
+    assert snapshot.buying_power == 20000
+    assert snapshot.last_equity == 10000
+    assert snapshot.shorting_enabled is True
+    mock_trading_client.assert_called_once_with(
+        api_key="PKTEST",
+        secret_key="SKTEST",
+        paper=True,
+    )
+
+
+def test_historical_bars_use_iex_and_return_readable_data(mocker):
+    patch_paper_trading_client(mocker)
+    mock_data_client = mocker.patch(
+        "app.brokers.alpaca.client.StockHistoricalDataClient",
+        autospec=True,
+    )
+    timestamp = datetime(2026, 12, 21, 15, tzinfo=timezone.utc)
+    mock_data_client.return_value.get_stock_bars.return_value = SimpleNamespace(
+        data={
+            "SPY": [
+                SimpleNamespace(
+                    timestamp=timestamp,
+                    open=600,
+                    high=605,
+                    low=599,
+                    close=604,
+                    volume=1000,
+                    trade_count=25,
+                    vwap=602.5,
+                )
+            ]
+        }
+    )
+
+    client = AlpacaPaperClient(valid_settings())
+    result = client.get_historical_bars("spy", timeframe="5Min", days=7)
+
+    request = mock_data_client.return_value.get_stock_bars.call_args.args[0]
+    assert request.feed.value == "iex"
+    assert result["feed"] == "iex"
+    assert result["bar_count"] == 1
+    assert result["data_available"] is True
+    assert result["bars"][0]["close"] == 604
+    mock_data_client.assert_called_once_with(api_key="PKTEST", secret_key="SKTEST")
+
+
+def test_latest_stock_trade_accepts_sdk_mapping_response(mocker):
+    patch_paper_trading_client(mocker)
+    mock_data_client = mocker.patch(
+        "app.brokers.alpaca.client.StockHistoricalDataClient",
+        autospec=True,
+    )
+    timestamp = datetime(2026, 12, 21, 15, tzinfo=timezone.utc)
+    mock_data_client.return_value.get_stock_latest_trade.return_value = {
+        "SPY": SimpleNamespace(price=600.25, timestamp=timestamp)
+    }
+
+    client = AlpacaPaperClient(valid_settings())
+    trade = client.get_latest_trade("spy")
+
+    request = (
+        mock_data_client.return_value.get_stock_latest_trade.call_args.args[0]
+    )
+    assert request.symbol_or_symbols == "SPY"
+    assert request.feed.value == "iex"
+    assert trade == {
+        "price": 600.25,
+        "timestamp": timestamp.isoformat(),
+    }
+
+
+def test_crypto_assets_are_limited_to_the_read_only_scanner_universe(mocker):
+    mock_trading_client = patch_paper_trading_client(mocker)
+    mock_trading_client.return_value.get_all_assets.return_value = [
+        SimpleNamespace(
+            symbol="BTC/USD",
+            name="BTC/USD pair",
+            tradable=True,
+            min_trade_increment="0.000000001",
+            min_order_size="0.00002",
+        ),
+        SimpleNamespace(
+            symbol="DOGE/USD",
+            name="DOGE/USD pair",
+            tradable=True,
+            min_trade_increment="0.000001",
+            min_order_size="1",
+        ),
+    ]
+
+    assets = AlpacaPaperClient(valid_settings()).get_crypto_assets()
+
+    request = mock_trading_client.return_value.get_all_assets.call_args.args[0]
+    assert request.asset_class.value == "crypto"
+    assert [asset["symbol"] for asset in assets] == ["BTC/USD"]
+    assert assets[0]["min_trade_increment"] == 0.000000001
+    assert assets[0]["min_order_size"] == 0.00002
+
+
+def test_crypto_historical_bars_use_us_feed_and_reject_unapproved_pairs(mocker):
+    patch_paper_trading_client(mocker)
+    mock_crypto_client = mocker.patch(
+        "app.brokers.alpaca.client.CryptoHistoricalDataClient",
+        autospec=True,
+    )
+    timestamp = datetime(2026, 12, 21, 15, tzinfo=timezone.utc)
+    mock_crypto_client.return_value.get_crypto_bars.return_value = SimpleNamespace(
+        data={
+            "BTC/USD": [
+                SimpleNamespace(
+                    timestamp=timestamp,
+                    open=90_000,
+                    high=91_000,
+                    low=89_000,
+                    close=90_500,
+                    volume=10,
+                    trade_count=100,
+                    vwap=90_250,
+                )
+            ]
+        }
+    )
+    client = AlpacaPaperClient(valid_settings())
+
+    result = client.get_crypto_historical_bars("btc/usd", "1Hour", 30)
+
+    request = mock_crypto_client.return_value.get_crypto_bars.call_args.args[0]
+    feed = mock_crypto_client.return_value.get_crypto_bars.call_args.kwargs["feed"]
+    assert request.symbol_or_symbols == "BTC/USD"
+    assert feed.value == "us"
+    assert result["feed"] == "us"
+    assert result["bars"][0]["close"] == 90_500
+    with pytest.raises(ValueError, match="no permitido"):
+        client.get_crypto_historical_bars("DOGE/USD")
+    mock_crypto_client.return_value.get_crypto_bars.assert_called_once()
+
+
+def test_crypto_latest_trade_uses_us_feed_and_validates_pair(mocker):
+    patch_paper_trading_client(mocker)
+    mock_crypto_client = mocker.patch(
+        "app.brokers.alpaca.client.CryptoHistoricalDataClient",
+        autospec=True,
+    )
+    timestamp = datetime(2026, 12, 21, 15, tzinfo=timezone.utc)
+    mock_crypto_client.return_value.get_crypto_latest_trade.return_value = {
+        "BTC/USD": SimpleNamespace(price=90_500, timestamp=timestamp)
+    }
+
+    client = AlpacaPaperClient(valid_settings())
+    trade = client.get_crypto_latest_trade("btc/usd")
+
+    request = (
+        mock_crypto_client.return_value.get_crypto_latest_trade.call_args.args[0]
+    )
+    feed = (
+        mock_crypto_client.return_value.get_crypto_latest_trade.call_args.kwargs[
+            "feed"
+        ]
+    )
+    assert request.symbol_or_symbols == "BTC/USD"
+    assert feed.value == "us"
+    assert trade == {
+        "price": 90_500,
+        "timestamp": timestamp.isoformat(),
+    }
+    with pytest.raises(ValueError, match="no permitido"):
+        client.get_crypto_latest_trade("DOGE/USD")
+
+
+def test_crypto_market_order_uses_fractional_quantity_and_gtc(mocker):
+    mock_trading_client = patch_paper_trading_client(mocker)
+    mock_trading_client.return_value.submit_order.return_value = SimpleNamespace(
+        id="crypto-paper-order-1",
+        client_order_id="pb-btc-usd-test",
+        status=SimpleNamespace(value="new"),
+        symbol="BTC/USD",
+        qty="0.0123",
+    )
+    client = AlpacaPaperClient(valid_settings())
+
+    result = client.submit_market_order(
+        symbol="BTC/USD",
+        quantity=0.0123,
+        side="buy",
+        client_order_id="pb-btc-usd-test",
+        crypto=True,
+    )
+
+    request = mock_trading_client.return_value.submit_order.call_args.args[0]
+    assert request.symbol == "BTC/USD"
+    assert request.qty == 0.0123
+    assert request.side.value == "buy"
+    assert request.time_in_force.value == "gtc"
+    assert request.order_class is None
+    assert result["side"] == "buy"
+    assert result["quantity"] == 0.0123
+
+
+def test_equity_market_exit_supports_fractional_qty_and_day_tif(mocker):
+    mock_trading_client = patch_paper_trading_client(mocker)
+    mock_trading_client.return_value.submit_order.return_value = SimpleNamespace(
+        id="spy-paper-exit-1",
+        client_order_id="pb-spy-exit-test",
+        status=SimpleNamespace(value="new"),
+        symbol="SPY",
+        qty="0.001360622",
+    )
+    client = AlpacaPaperClient(valid_settings())
+
+    result = client.submit_market_order(
+        symbol="SPY",
+        quantity=0.001360622,
+        side="sell",
+        client_order_id="pb-spy-exit-test",
+    )
+
+    request = mock_trading_client.return_value.submit_order.call_args.args[0]
+    assert request.symbol == "SPY"
+    assert request.qty == 0.001360622
+    assert request.side.value == "sell"
+    assert request.time_in_force.value == "day"
+    assert request.order_class is None
+    assert result["side"] == "sell"
+
+
+@pytest.mark.parametrize(
+    ("symbol", "timeframe", "days"),
+    [
+        ("TSLA", "1Day", 30),
+        ("SPY", "1Week", 30),
+        ("SPY", "1Day", 3651),
+    ],
+)
+def test_invalid_historical_bar_request_is_rejected(
+    mocker,
+    symbol: str,
+    timeframe: str,
+    days: int,
+):
+    patch_paper_trading_client(mocker)
+    mock_data_client = mocker.patch(
+        "app.brokers.alpaca.client.StockHistoricalDataClient",
+        autospec=True,
+    )
+    client = AlpacaPaperClient(valid_settings())
+
+    with pytest.raises(ValueError):
+        client.get_historical_bars(symbol, timeframe, days)
+
+    mock_data_client.return_value.get_stock_bars.assert_not_called()
+
+
+def test_positions_are_read_only_and_normalized(mocker):
+    mock_trading_client = patch_paper_trading_client(mocker)
+    mocker.patch(
+        "app.brokers.alpaca.client.StockHistoricalDataClient",
+        autospec=True,
+    )
+    mock_trading_client.return_value.get_all_positions.return_value = [
+        SimpleNamespace(
+            symbol="SPY",
+            qty="2",
+            side="long",
+            avg_entry_price="500",
+            market_value="1010",
+            cost_basis="1000",
+            unrealized_pl="10",
+            unrealized_plpc="0.01",
+        )
+    ]
+
+    positions = AlpacaPaperClient(valid_settings()).get_positions()
+
+    assert positions[0]["symbol"] == "SPY"
+    assert positions[0]["quantity"] == 2
+    assert positions[0]["unrealized_pl_percent"] == 1
+
+
+def test_paper_guard_rejects_a_modified_live_sdk_endpoint(mocker):
+    mock_trading_client = patch_paper_trading_client(mocker)
+    mock_trading_client.return_value._base_url = SimpleNamespace(
+        value="https://api.alpaca.markets"
+    )
+
+    client = AlpacaPaperClient(valid_settings())
+
+    with pytest.raises(AlpacaConnectionError, match="endpoint Paper"):
+        client.verify_paper_environment()
+
+
+def test_protected_market_order_uses_bracket_and_unique_client_id(mocker):
+    mock_trading_client = patch_paper_trading_client(mocker)
+    mock_trading_client.return_value.submit_order.return_value = SimpleNamespace(
+        id="broker-order-1",
+        client_order_id="pb-spy-test",
+        status="new",
+        symbol="SPY",
+        qty="2",
+    )
+    client = AlpacaPaperClient(valid_settings())
+
+    result = client.submit_protected_market_order(
+        symbol="SPY",
+        side="long",
+        quantity=2,
+        stop_loss=490.12,
+        take_profit=520.34,
+        client_order_id="pb-spy-test",
+    )
+
+    request = mock_trading_client.return_value.submit_order.call_args.args[0]
+    assert request.order_class.value == "bracket"
+    assert request.stop_loss.stop_price == 490.12
+    assert request.take_profit.limit_price == 520.34
+    assert request.client_order_id == "pb-spy-test"
+    assert result["id"] == "broker-order-1"
+
+
+def test_recent_order_query_requests_all_statuses(mocker):
+    mock_trading_client = patch_paper_trading_client(mocker)
+    mock_trading_client.return_value.get_orders.return_value = [
+        SimpleNamespace(
+            id="broker-order-1",
+            client_order_id="pb-spy-test",
+            symbol="SPY",
+            status=SimpleNamespace(value="filled"),
+        )
+    ]
+    mocker.patch(
+        "app.brokers.alpaca.client.StockHistoricalDataClient",
+        autospec=True,
+    )
+    client = AlpacaPaperClient(valid_settings())
+
+    orders = client.get_recent_orders()
+
+    request = mock_trading_client.return_value.get_orders.call_args.args[0]
+    assert request.status.value == "all"
+    assert orders[0]["status"] == "filled"
+    assert orders[0]["client_order_id"] == "pb-spy-test"
+
+
+def test_market_data_api_returns_feed_and_bars(mocker):
+    mock_client = mocker.patch("app.main.AlpacaPaperClient")
+    mock_client.return_value.get_historical_bars.return_value = {
+        "symbol": "SPY",
+        "timeframe": "1Day",
+        "feed": "iex",
+        "bar_count": 0,
+        "data_available": False,
+        "bars": [],
+    }
+
+    async def get_response():
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(
+            transport=transport,
+            base_url="http://test",
+        ) as client:
+            return await client.get("/api/market-data/SPY/bars?days=7")
+
+    response = asyncio.run(get_response())
+
+    assert response.status_code == 200
+    assert response.json()["feed"] == "iex"
+    assert response.json()["data_available"] is False
+    mock_client.return_value.get_historical_bars.assert_called_once_with(
+        "SPY",
+        "1Day",
+        7,
+    )
+
+
+def test_positions_api_returns_paper_positions(mocker):
+    mock_client = mocker.patch("app.main.AlpacaPaperClient")
+    mock_client.return_value.get_positions.return_value = [
+        {"symbol": "SPY", "quantity": 2}
+    ]
+
+    async def get_response():
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(
+            transport=transport,
+            base_url="http://test",
+        ) as client:
+            return await client.get("/api/positions")
+
+    response = asyncio.run(get_response())
+
+    assert response.status_code == 200
+    assert response.json() == {
+        "positions": [{"symbol": "SPY", "quantity": 2}],
+        "trading_mode": "paper",
+    }
+
+
+def test_crypto_scanner_api_returns_read_only_signals(mocker):
+    mock_client = mocker.patch("app.main.AlpacaPaperClient")
+    mock_client.return_value.get_crypto_assets.return_value = [
+        {"symbol": symbol, "tradable": True}
+        for symbol in ("BTC/USD", "ETH/USD", "SOL/USD")
+    ]
+    latest_hour = datetime.now(timezone.utc).replace(
+        minute=0,
+        second=0,
+        microsecond=0,
+    ) - timedelta(hours=2)
+    bars = [
+        {
+            "timestamp": (latest_hour - timedelta(hours=219 - index)).isoformat(),
+            "open": 100.0,
+            "high": 102.0,
+            "low": 98.0,
+            "close": 100.0,
+            "volume": 1000.0,
+        }
+        for index in range(220)
+    ]
+    mock_client.return_value.get_crypto_historical_bars.return_value = {
+        "feed": "us",
+        "bars": bars,
+    }
+    mocker.patch(
+        "app.main.calculate_indicators",
+        return_value={"data_sufficient": True, "indicators": {}},
+    )
+    mocker.patch(
+        "app.main.generate_trend_momentum_signal",
+        return_value={
+            "direction": "none",
+            "reason": "No hay señal.",
+            "failed_conditions": ["long:volume_confirmed"],
+        },
+    )
+
+    async def get_response():
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(
+            transport=transport,
+            base_url="http://test",
+        ) as client:
+            return await client.get("/api/crypto/scan")
+
+    response = asyncio.run(get_response())
+
+    assert response.status_code == 200
+    assert response.json()["mode"] == "read_only"
+    assert response.json()["news_included"] is False
+    assert len(response.json()["symbols"]) == 3
+    assert response.json()["symbols"][0]["failed_conditions"] == [
+        "long:volume_confirmed"
+    ]
+    mock_client.return_value.get_crypto_historical_bars.assert_called()
+    mock_client.return_value.submit_protected_market_order.assert_not_called()
+
+
+def test_crypto_backtest_api_is_read_only_and_uses_pair_precision(mocker):
+    mock_client = mocker.patch("app.main.AlpacaPaperClient")
+    current_day = datetime.now(timezone.utc).replace(
+        hour=0,
+        minute=0,
+        second=0,
+        microsecond=0,
+    )
+    last_completed_day = current_day - timedelta(days=1)
+    mock_client.return_value.get_crypto_assets.return_value = [
+        {
+            "symbol": "BTC/USD",
+            "min_trade_increment": 1e-9,
+            "min_order_size": 0.00002,
+        }
+    ]
+    mock_client.return_value.get_crypto_historical_bars.return_value = {
+        "symbol": "BTC/USD",
+        "timeframe": "1Day",
+        "feed": "us",
+        "start": "2024-12-22T00:00:00+00:00",
+        "end": "2026-12-22T00:00:00+00:00",
+        "bars": [
+            {"timestamp": last_completed_day.isoformat()},
+            {"timestamp": current_day.isoformat()},
+        ],
+    }
+    mock_backtest = mocker.patch(
+        "app.main.walk_forward_crypto_backtest",
+        return_value={
+            "out_of_sample": {"trade_count": 0, "total_return": 0.0},
+            "warning": "solo lectura",
+        },
+    )
+
+    async def get_response():
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(
+            transport=transport,
+            base_url="http://test",
+        ) as client:
+            return await client.get(
+                "/api/crypto/backtest?symbol=BTC%2FUSD&days=730&risk_per_trade=0.01"
+            )
+
+    response = asyncio.run(get_response())
+
+    assert response.status_code == 200
+    assert response.json()["mode"] == "read_only"
+    assert response.json()["data_end"] == last_completed_day.isoformat()
+    assert mock_backtest.call_args.args[0] == [
+        {"timestamp": last_completed_day.isoformat()}
+    ]
+    config = mock_backtest.call_args.kwargs["config"]
+    assert config.risk_per_trade == 0.01
+    assert config.quantity_increment == 1e-9
+    assert config.minimum_order_size == 0.00002
+    mock_client.return_value.submit_protected_market_order.assert_not_called()
+
+
+def test_indicators_calculate_trend_and_markers_from_historical_bars():
+    bars = []
+    for index in range(220):
+        close = 100 + index * 0.5
+        bars.append(
+            {
+                "timestamp": datetime(
+                    2026,
+                    1,
+                    1,
+                    tzinfo=timezone.utc,
+                )
+                + timedelta(days=index),
+                "open": close - 0.2,
+                "high": close + 2,
+                "low": close - index * 0.1,
+                "close": close,
+                "volume": 1000 + index,
+            }
+        )
+
+    result = calculate_indicators(bars)
+
+    assert result["bar_count"] == 220
+    assert result["data_sufficient"] is True
+    assert result["indicators"]["ema_200"] is not None
+    assert result["indicators"]["rsi_14"] == 100
+    assert result["indicators"]["vwap_session"] is not None
+    assert result["indicators"]["market_regime"] == "alcista"
+
+
+def test_indicators_mark_insufficient_history_and_empty_data():
+    short_history = [
+        {
+            "timestamp": datetime(2026, 1, 1, tzinfo=timezone.utc),
+            "high": 101,
+            "low": 99,
+            "close": 100,
+            "volume": 500,
+        }
+    ]
+
+    short_result = calculate_indicators(short_history)
+    empty_result = calculate_indicators([])
+
+    assert short_result["data_sufficient"] is False
+    assert short_result["indicators"]["ema_200"] is None
+    assert "ema_200" in short_result["missing_indicators"]
+    assert empty_result["indicators"] is None
+    assert empty_result["data_sufficient"] is False
+
+
+def test_indicators_reject_invalid_ohlcv_data():
+    bars = [
+        {
+            "timestamp": datetime(2026, 1, 1, tzinfo=timezone.utc),
+            "high": 98,
+            "low": 99,
+            "close": 100,
+            "volume": 500,
+        }
+    ]
+
+    with pytest.raises(ValueError, match="fuera de rango"):
+        calculate_indicators(bars)
+

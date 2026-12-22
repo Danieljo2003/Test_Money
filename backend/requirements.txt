@@ -1,0 +1,12 @@
+alpaca-py>=0.43,<1
+fastapi>=0.115,<1
+uvicorn[standard]>=0.34,<1
+pydantic-settings>=2.7,<3
+pytest>=8.3,<9
+pytest-mock>=3.14,<4
+httpx>=0.28,<1
+SQLAlchemy>=2.0,<3
+alembic>=1.14,<2
+psycopg[binary]>=3.2,<4
+scikit-learn>=1.6,<2
+
