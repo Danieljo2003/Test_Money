@@ -24,6 +24,7 @@ from alpaca.trading.requests import (
     GetAssetsRequest,
     GetOrdersRequest,
     MarketOrderRequest,
+    StopLimitOrderRequest,
     StopLossRequest,
     TakeProfitRequest,
 )
@@ -71,6 +72,10 @@ INITIAL_SYMBOLS = frozenset(
     {"SPY", "QQQ", "NVDA", "AMD", "MSFT", "AAPL", "AMZN", "META", "GOOGL"}
 )
 CRYPTO_SCANNER_SYMBOLS = ("BTC/USD", "ETH/USD", "SOL/USD")
+DEFAULT_CRYPTO_PRICE_INCREMENT = 0.01
+_CRYPTO_SYMBOL_ALIASES = {
+    symbol.replace("/", ""): symbol for symbol in CRYPTO_SCANNER_SYMBOLS
+}
 TIMEFRAMES = {
     "5Min": TimeFrame(5, TimeFrameUnit.Minute),
     "15Min": TimeFrame(15, TimeFrameUnit.Minute),
@@ -82,6 +87,11 @@ CRYPTO_TIMEFRAMES = {
     "1Hour": TimeFrame(1, TimeFrameUnit.Hour),
     "1Day": TimeFrame(1, TimeFrameUnit.Day),
 }
+
+
+def normalize_symbol(symbol: str) -> str:
+    """Unifica los pares cripto: Alpaca lista las posiciones como BTCUSD."""
+    return _CRYPTO_SYMBOL_ALIASES.get(symbol, symbol)
 
 
 class AlpacaPaperClient:
@@ -211,7 +221,7 @@ class AlpacaPaperClient:
             {
                 "id": str(order.id),
                 "client_order_id": str(order.client_order_id),
-                "symbol": str(order.symbol),
+                "symbol": normalize_symbol(str(order.symbol)),
                 "status": str(getattr(order.status, "value", order.status)),
             }
             for order in orders
@@ -237,7 +247,7 @@ class AlpacaPaperClient:
             {
                 "id": str(order.id),
                 "client_order_id": str(order.client_order_id),
-                "symbol": str(order.symbol),
+                "symbol": normalize_symbol(str(order.symbol)),
                 "status": str(getattr(order.status, "value", order.status)),
             }
             for order in orders
@@ -273,7 +283,9 @@ class AlpacaPaperClient:
             qty=quantity,
             side=OrderSide.BUY if normalized_side == "long" else OrderSide.SELL,
             type=OrderType.MARKET,
-            time_in_force=TimeInForce.DAY,
+            # Con DAY, el stop y el objetivo vencen al cierre y la posición
+            # amanece sin protección.
+            time_in_force=TimeInForce.GTC,
             order_class=OrderClass.BRACKET,
             stop_loss=StopLossRequest(stop_price=round(stop_loss, 2)),
             take_profit=TakeProfitRequest(limit_price=round(take_profit, 2)),
@@ -349,6 +361,65 @@ class AlpacaPaperClient:
             "quantity": float(order.qty),
         }
 
+    def submit_crypto_stop_limit_order(
+        self,
+        *,
+        symbol: str,
+        quantity: float,
+        stop_price: float,
+        limit_price: float,
+        client_order_id: str,
+    ) -> dict[str, Any]:
+        """Deja en Alpaca un stop de venta que sigue activo sin el backend."""
+        self.verify_paper_environment()
+        normalized_symbol = symbol.strip().upper()
+        if normalized_symbol not in CRYPTO_SCANNER_SYMBOLS:
+            raise ValueError(f"Símbolo no permitido: {normalized_symbol or '(vacío)'}")
+        if not isfinite(quantity) or quantity <= 0:
+            raise ValueError("quantity debe ser un número positivo")
+        if not 0 < limit_price <= stop_price:
+            raise ValueError("El límite debe ser positivo y no superar el stop")
+        if not client_order_id.strip():
+            raise ValueError("client_order_id es obligatorio para evitar duplicados")
+        request = StopLimitOrderRequest(
+            symbol=normalized_symbol,
+            qty=quantity,
+            side=OrderSide.SELL,
+            type=OrderType.STOP_LIMIT,
+            time_in_force=TimeInForce.GTC,
+            stop_price=stop_price,
+            limit_price=limit_price,
+            client_order_id=client_order_id,
+        )
+        try:
+            order = self._client.submit_order(request)
+        except Exception as exc:
+            raise AlpacaConnectionError(
+                f"Alpaca no confirmó el stop de {normalized_symbol}: "
+                f"{type(exc).__name__}"
+            ) from exc
+        if not getattr(order, "id", None):
+            raise AlpacaConnectionError(
+                "Alpaca no devolvió un identificador de orden; revisar el broker."
+            )
+        return {
+            "id": str(order.id),
+            "client_order_id": str(order.client_order_id),
+            "status": str(getattr(order.status, "value", order.status)),
+            "symbol": normalized_symbol,
+            "side": "sell",
+            "quantity": float(order.qty),
+        }
+
+    def cancel_order(self, order_id: str) -> None:
+        self.verify_paper_environment()
+        try:
+            self._client.cancel_order_by_id(order_id)
+        except Exception as exc:
+            raise AlpacaConnectionError(
+                f"No fue posible cancelar la orden Paper: {type(exc).__name__}"
+            ) from exc
+
     def get_positions(self) -> list[dict[str, Any]]:
         self.verify_paper_environment()
         try:
@@ -360,7 +431,7 @@ class AlpacaPaperClient:
 
         return [
             {
-                "symbol": position.symbol,
+                "symbol": normalize_symbol(position.symbol),
                 "quantity": float(position.qty),
                 "side": str(getattr(position.side, "value", position.side)),
                 "average_entry_price": float(position.avg_entry_price),
@@ -520,11 +591,15 @@ class AlpacaPaperClient:
             try:
                 increment = float(asset.min_trade_increment)
                 minimum_order_size = float(asset.min_order_size)
+                price_increment = float(
+                    getattr(asset, "price_increment", None)
+                    or DEFAULT_CRYPTO_PRICE_INCREMENT
+                )
             except (AttributeError, TypeError, ValueError) as exc:
                 raise AlpacaConnectionError(
                     f"Alpaca devolvió precisión inválida para {symbol}"
                 ) from exc
-            if increment <= 0 or minimum_order_size < 0:
+            if increment <= 0 or minimum_order_size < 0 or price_increment <= 0:
                 raise AlpacaConnectionError(
                     f"Alpaca devolvió límites inválidos para {symbol}"
                 )
@@ -535,6 +610,7 @@ class AlpacaPaperClient:
                     "tradable": True,
                     "min_trade_increment": increment,
                     "min_order_size": minimum_order_size,
+                    "price_increment": price_increment,
                 }
             )
         return result
@@ -565,7 +641,9 @@ class AlpacaPaperClient:
             timeframe=CRYPTO_TIMEFRAMES[timeframe],
             start=end - timedelta(days=days),
             end=end,
-            limit=10_000,
+            # Sin límite el SDK pagina; con 10.000 velas horarias se perderían
+            # los datos más recientes en periodos largos.
+            limit=None,
         )
         try:
             bar_set = self._crypto_data_client.get_crypto_bars(

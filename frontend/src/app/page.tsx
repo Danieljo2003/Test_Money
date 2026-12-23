@@ -90,6 +90,7 @@ type BotStatus = {
   symbols: string[];
   crypto_symbols: string[];
   crypto_trading_enabled: boolean;
+  equity_entries_enabled: boolean;
   managed_positions: {
     symbol: string;
     direction: string;
@@ -503,7 +504,13 @@ export default function Home() {
               <p className="bot-error" role="alert">{displayedBotStatus.last_error}</p>
             )}
             <div className="bot-meta">
-              <span>Símbolos: {displayedBotStatus?.symbols.join(", ") ?? "—"}</span>
+              <span>
+                Acciones: {displayedBotStatus
+                  ? displayedBotStatus.equity_entries_enabled
+                    ? displayedBotStatus.symbols.join(", ")
+                    : "entradas desactivadas"
+                  : "—"}
+              </span>
               <span>
                 Cripto Paper: {displayedBotStatus?.crypto_symbols.join(", ") || "no disponible"}
               </span>
@@ -605,7 +612,7 @@ export default function Home() {
                     objetivo {position.take_profit ? money(position.take_profit) : "—"}
                   </span>
                 ))}
-                <small>Las salidas son órdenes de mercado revisadas localmente; el backend debe seguir encendido.</small>
+                <small>El stop cripto queda en Alpaca; las demás salidas necesitan el backend encendido.</small>
               </div>
             )}
             {notificationHint && (
@@ -617,9 +624,9 @@ export default function Home() {
               diarias/semanales y límites de posiciones no cambian con el nivel. Los avisos del
               navegador requieren permiso y que esta página permanezca abierta. La aplicación
               ejecuta órdenes Paper en acciones/ETF de EE. UU. y BTC/USD, ETH/USD, SOL/USD.
-              Cripto solo usa análisis técnico, sin noticias ni cortos; sus salidas se gestionan
-              cada cinco minutos por el backend, no con órdenes protectoras del broker. Si el
-              backend se detiene, las posiciones cripto quedan sin esas salidas automáticas.
+              Cripto solo usa análisis técnico, sin noticias ni cortos. Su stop queda como orden
+              stop-limit en Alpaca, que puede no ejecutarse en una caída brusca. Si el backend se
+              detiene, no se revisa la salida por cambio de tendencia.
               No integra opciones ni futuros.
             </small>
           </section>
@@ -674,9 +681,9 @@ export default function Home() {
               </button>
             </div>
             <p className="crypto-disclaimer">
-              BTC/USD, ETH/USD y SOL/USD · señales con velas horarias cerradas · solo largos.
-              Con el bot armado puede enviar órdenes Paper; las salidas locales se revisan cada 5 min
-              y requieren que el backend siga activo. Sin filtro de noticias. El backtest es histórico,
+              BTC/USD, ETH/USD y SOL/USD · tendencia en velas de 4 horas cerradas · solo largos.
+              Con el bot armado puede enviar órdenes Paper; el stop queda en Alpaca y
+              la salida por cambio de tendencia requiere que el backend siga activo. Sin filtro de noticias. El backtest es histórico,
               no una recomendación.
             </p>
             {cryptoScanError && <p className="bot-error" role="alert">{cryptoScanError}</p>}
@@ -692,7 +699,11 @@ export default function Home() {
                         <small>{entry.bar_count ?? 0} velas · {entry.timeframe}</small>
                       </div>
                       <span className={`crypto-direction ${entry.direction}`}>
-                        {entry.direction === "none" ? "SIN SEÑAL" : entry.direction.toUpperCase()}
+                        {entry.direction === "none"
+                          ? "SIN SEÑAL"
+                          : entry.direction === "exit"
+                            ? "BAJISTA"
+                            : entry.direction.toUpperCase()}
                       </span>
                     </div>
                     <div className="crypto-price">

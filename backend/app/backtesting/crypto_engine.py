@@ -7,9 +7,14 @@ from typing import Any
 import numpy as np
 import pandas as pd
 
-from app.analysis.indicators import calculate_indicators
 from app.backtesting.engine import validate_bars
-from app.strategies.trend_momentum import generate_trend_momentum_signal
+from app.strategies.crypto_trend import (
+    ENTRY_CONDITIONS,
+    MINIMUM_BARS,
+    STRATEGY_NAME,
+    CryptoTrendParameters,
+    crypto_trend_conditions,
+)
 
 
 @dataclass(frozen=True)
@@ -20,7 +25,7 @@ class CryptoBacktestConfig:
     slippage_bps: float = 10.0
     quantity_increment: float = 1e-9
     minimum_order_size: float = 0.0
-    minimum_history_bars: int = 200
+    minimum_history_bars: int = MINIMUM_BARS
 
     def __post_init__(self) -> None:
         if not isfinite(self.initial_capital) or self.initial_capital <= 0:
@@ -35,8 +40,10 @@ class CryptoBacktestConfig:
             raise ValueError("quantity_increment debe ser positivo")
         if not isfinite(self.minimum_order_size) or self.minimum_order_size < 0:
             raise ValueError("minimum_order_size no puede ser negativo")
-        if self.minimum_history_bars < 200:
-            raise ValueError("minimum_history_bars debe ser al menos 200")
+        if self.minimum_history_bars < MINIMUM_BARS:
+            raise ValueError(
+                f"minimum_history_bars debe ser al menos {MINIMUM_BARS}"
+            )
 
 
 def _round_quantity(quantity: float, increment: float) -> float:
@@ -59,11 +66,20 @@ def run_crypto_trend_backtest(
             f"se recibieron {len(frame)}"
         )
 
+    # Cada fila usa solo datos hasta el cierre de su vela; se opera en la siguiente.
+    conditions = crypto_trend_conditions(frame)
+    entry_signals = conditions[list(ENTRY_CONDITIONS)].all(axis=1).to_numpy()
+    exit_signals = conditions["trend_reversed"].to_numpy()
+    stop_distances = (
+        conditions["atr"] * CryptoTrendParameters().stop_atr_multiple
+    ).to_numpy()
+
     cash = config.initial_capital
     equity_values = [cash]
     trades: list[dict[str, Any]] = []
     position: dict[str, Any] | None = None
     pending_signal: dict[str, Any] | None = None
+    exit_pending = False
     fee_rate = config.taker_fee_bps / 10_000
     slippage = config.slippage_bps / 10_000
 
@@ -71,9 +87,8 @@ def run_crypto_trend_backtest(
         bar = frame.iloc[index]
         if position is None and pending_signal is not None:
             raw_entry = float(bar.open)
-            stop_loss = float(pending_signal["stop_loss"])
-            take_profit = float(pending_signal["take_profit"])
-            if stop_loss < raw_entry < take_profit:
+            stop_loss = raw_entry - float(pending_signal["stop_distance"])
+            if 0 < stop_loss < raw_entry:
                 entry_fill = raw_entry * (1 + slippage)
                 stop_fill = stop_loss * (1 - slippage)
                 unit_risk = (
@@ -93,7 +108,6 @@ def run_crypto_trend_backtest(
                 if (
                     quantity >= config.minimum_order_size
                     and quantity > 0
-                    and entry_fill < take_profit
                 ):
                     entry_fee = quantity * entry_fill * fee_rate
                     cash -= quantity * entry_fill + entry_fee
@@ -103,7 +117,6 @@ def run_crypto_trend_backtest(
                         "entry_time": bar.timestamp.isoformat(),
                         "entry_fill": entry_fill,
                         "stop_loss": stop_loss,
-                        "take_profit": take_profit,
                         "entry_fee": entry_fee,
                         "risk_amount": quantity * unit_risk,
                     }
@@ -112,16 +125,12 @@ def run_crypto_trend_backtest(
         if position is not None:
             exit_price: float | None = None
             exit_reason: str | None = None
-            if bar.open <= position["stop_loss"]:
+            if exit_pending:
+                exit_price, exit_reason = float(bar.open), "trend_reversal"
+            elif bar.open <= position["stop_loss"]:
                 exit_price, exit_reason = float(bar.open), "stop_gap"
-            elif bar.open >= position["take_profit"]:
-                exit_price, exit_reason = float(bar.open), "target_gap"
-            elif bar.low <= position["stop_loss"] and bar.high >= position["take_profit"]:
-                exit_price, exit_reason = position["stop_loss"], "stop_ambiguous_bar"
             elif bar.low <= position["stop_loss"]:
                 exit_price, exit_reason = position["stop_loss"], "stop"
-            elif bar.high >= position["take_profit"]:
-                exit_price, exit_reason = position["take_profit"], "target"
 
             if exit_price is not None and exit_reason is not None:
                 exit_fill = exit_price * (1 - slippage)
@@ -141,7 +150,6 @@ def run_crypto_trend_backtest(
                         "entry_price": round(position["entry_fill"], 8),
                         "exit_price": round(exit_fill, 8),
                         "stop_loss": round(position["stop_loss"], 8),
-                        "take_profit": round(position["take_profit"], 8),
                         "risk_amount": round(position["risk_amount"], 6),
                         "gross_pnl": round(gross_pnl, 6),
                         "fees": round(position["entry_fee"] + exit_fee, 6),
@@ -151,19 +159,12 @@ def run_crypto_trend_backtest(
                 )
                 position = None
 
+        exit_pending = position is not None and bool(exit_signals[index])
         if position is None and index < len(frame) - 1:
-            history = frame.iloc[: index + 1]
-            analysis = calculate_indicators(
-                history[
-                    ["timestamp", "open", "high", "low", "close", "volume"]
-                ].to_dict("records")
-            )
-            signal = generate_trend_momentum_signal(analysis)
-            if signal["direction"] == "long":
+            if entry_signals[index] and stop_distances[index] > 0:
                 pending_signal = {
                     "signal_time": bar.timestamp.isoformat(),
-                    "stop_loss": float(signal["stop_loss"]),
-                    "take_profit": float(signal["take_profit"]),
+                    "stop_distance": float(stop_distances[index]),
                 }
 
         marked_equity = cash
@@ -190,7 +191,6 @@ def run_crypto_trend_backtest(
                 "entry_price": round(position["entry_fill"], 8),
                 "exit_price": round(exit_fill, 8),
                 "stop_loss": round(position["stop_loss"], 8),
-                "take_profit": round(position["take_profit"], 8),
                 "risk_amount": round(position["risk_amount"], 6),
                 "gross_pnl": round(gross_pnl, 6),
                 "fees": round(position["entry_fee"] + exit_fee, 6),
@@ -209,23 +209,25 @@ def run_crypto_trend_backtest(
     gross_loss = abs(sum(losses))
     drawdown = equity.div(equity.cummax()).sub(1)
     downside = returns[returns < 0]
+    bar_duration = frame["timestamp"].diff().median()
+    periods_per_year = pd.Timedelta(days=365) / bar_duration
     annual_return = (
-        (cash / config.initial_capital) ** (365 / len(returns)) - 1
+        (cash / config.initial_capital) ** (periods_per_year / len(returns)) - 1
         if len(returns) and cash > 0
         else None
     )
     sharpe = (
-        float(returns.mean() / returns.std(ddof=1) * sqrt(365))
+        float(returns.mean() / returns.std(ddof=1) * sqrt(periods_per_year))
         if len(returns) > 1 and returns.std(ddof=1) > 0
         else None
     )
     sortino = (
-        float(returns.mean() / downside.std(ddof=1) * sqrt(365))
+        float(returns.mean() / downside.std(ddof=1) * sqrt(periods_per_year))
         if len(downside) > 1 and downside.std(ddof=1) > 0
         else None
     )
     return {
-        "strategy": "trend_momentum_long_only",
+        "strategy": STRATEGY_NAME,
         "bar_count": len(frame),
         "warmup_bars": config.minimum_history_bars,
         "initial_capital": round(config.initial_capital, 2),
@@ -252,7 +254,7 @@ def run_crypto_trend_backtest(
         "slippage_bps_per_fill": config.slippage_bps,
         "quantity_increment": config.quantity_increment,
         "fills_assumed_at_next_bar_open": True,
-        "same_bar_stop_target_policy": "stop_first_conservative",
+        "exit_policy": "stop_3_atr_or_trend_reversal",
         "short_signals": "ignored_no_crypto_shorting",
         "trades": trades,
     }

@@ -66,7 +66,7 @@ class TelegramService:
                 response = self.session.post(
                     f"{self.base_url}/sendMessage",
                     json=payload,
-                    timeout=60,
+                    timeout=10,
                 )
 
                 response.raise_for_status()
@@ -82,7 +82,10 @@ class TelegramService:
             return True
 
         except (requests.RequestException, ValueError, RuntimeError) as error:
-            logger.exception("Error enviando mensaje a Telegram: %s", error)
+            # El texto del error puede incluir la URL con el token del bot.
+            logger.error(
+                "Error enviando mensaje a Telegram: %s", type(error).__name__
+            )
             return False
 
     def send_alert(
