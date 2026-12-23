@@ -11,7 +11,7 @@ class RiskConfig:
     max_weekly_loss: float = 0.02
     max_drawdown: float = 0.05
     max_trades_per_day: int = 3
-    max_open_positions: int = 2
+    max_open_positions: int = 3
     max_asset_exposure: float = 0.10
     max_total_exposure: float = 0.20
     minimum_risk_reward: float = 1.5
@@ -85,7 +85,7 @@ class RiskManager:
         side: str,
         entry_price: float,
         stop_loss: float | None,
-        take_profit: float,
+        take_profit: float | None,
         context: RiskContext,
         quantity_increment: float = 1.0,
         minimum_quantity: float = 1.0,
@@ -103,7 +103,6 @@ class RiskManager:
         numeric_values = (
             entry_price,
             stop_loss,
-            take_profit,
             context.equity,
             context.buying_power,
             context.daily_pnl,
@@ -116,12 +115,14 @@ class RiskManager:
             minimum_quantity,
             fee_rate_per_side,
         )
+        if take_profit is not None:
+            numeric_values += (take_profit,)
         if not all(isfinite(value) for value in numeric_values):
             return self._blocked("Hay valores de precio, cuenta o riesgo inválidos.")
         if (
             entry_price <= 0
             or stop_loss <= 0
-            or take_profit <= 0
+            or (take_profit is not None and take_profit <= 0)
             or context.equity <= 0
             or context.high_watermark <= 0
             or context.buying_power < 0
@@ -159,18 +160,30 @@ class RiskManager:
             return self._blocked("Se alcanzó el drawdown máximo permitido.")
 
         if normalized_side == "long":
-            correctly_ordered = stop_loss < entry_price < take_profit
+            correctly_ordered = stop_loss < entry_price and (
+                take_profit is None or entry_price < take_profit
+            )
         else:
-            correctly_ordered = take_profit < entry_price < stop_loss
+            correctly_ordered = entry_price < stop_loss and (
+                take_profit is None or take_profit < entry_price
+            )
         if not correctly_ordered:
             return self._blocked(
                 "Entrada, stop loss y take profit no son coherentes con la dirección."
             )
 
         stop_distance = abs(entry_price - stop_loss)
-        reward_distance = abs(take_profit - entry_price)
-        risk_reward_ratio = reward_distance / stop_distance
-        if risk_reward_ratio < self.config.minimum_risk_reward:
+        # Sin objetivo de ganancia no hay relación riesgo/beneficio que comprobar:
+        # la salida la decide el stop o el cambio de tendencia.
+        risk_reward_ratio = (
+            None
+            if take_profit is None
+            else abs(take_profit - entry_price) / stop_distance
+        )
+        if (
+            risk_reward_ratio is not None
+            and risk_reward_ratio < self.config.minimum_risk_reward
+        ):
             return self._blocked("La relación riesgo/beneficio está bajo el mínimo.")
 
         daily_capacity = daily_loss_limit + context.daily_pnl
@@ -226,7 +239,9 @@ class RiskManager:
             "risk_budget": round(risk_budget, 2),
             "risk_amount": round(risk_amount, 2),
             "notional": round(quantity * entry_price, 2),
-            "risk_reward_ratio": round(risk_reward_ratio, 4),
+            "risk_reward_ratio": (
+                None if risk_reward_ratio is None else round(risk_reward_ratio, 4)
+            ),
             "authorized_equity_basis": round(authorized_equity, 2),
             "drawdown": round(drawdown, 6),
         }

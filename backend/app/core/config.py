@@ -41,6 +41,13 @@ class Settings(BaseSettings):
         validation_alias="TRADING_MODE",
     )
 
+    # ESTRATEGIA
+    # La señal de acciones en 5 minutos no mostró ventaja después de costos.
+    equity_entries_enabled: bool = Field(
+        default=False,
+        validation_alias="EQUITY_ENTRIES_ENABLED",
+    )
+
     # DATABASE
     database_url: str = Field(
         default="",

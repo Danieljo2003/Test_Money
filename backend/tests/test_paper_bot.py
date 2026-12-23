@@ -8,6 +8,7 @@ from sqlalchemy.orm import Session
 import pytest
 from pydantic import ValidationError
 
+from app.brokers.alpaca.client import AlpacaConnectionError
 from app.brokers.alpaca.paper_trading import (
     RISK_PER_TRADE_BY_LEVEL,
     PaperBotError,
@@ -28,6 +29,9 @@ class FakePaperClient:
         self.equity_bars = []
         self.crypto_latest_trade = None
         self.equity_latest_trade = None
+        self.open_orders = []
+        self.positions = []
+        self.stop_orders = []
 
     def verify_paper_environment(self):
         return None
@@ -51,10 +55,23 @@ class FakePaperClient:
         return []
 
     def get_positions(self):
-        return []
+        return self.positions
 
     def get_open_orders(self):
-        return []
+        return self.open_orders
+
+    def cancel_order(self, order_id):
+        self.open_orders = [
+            order for order in self.open_orders if order["id"] != order_id
+        ]
+
+    def submit_crypto_stop_limit_order(self, **order):
+        self.stop_orders.append(order)
+        return {
+            "id": f"stop-{len(self.stop_orders)}",
+            "client_order_id": order["client_order_id"],
+            "status": "new",
+        }
 
     def get_recent_orders(self, days=7):
         return []
@@ -98,6 +115,8 @@ def create_test_bot(tmp_path):
         APCA_API_BASE_URL="https://paper-api.alpaca.markets",
         TRADING_MODE="paper",
         DATABASE_URL=database_url,
+        TELEGRAM_BOT_TOKEN="",
+        EQUITY_ENTRIES_ENABLED=False,
     )
     return PaperTradingBot(settings, FakePaperClient())
 
@@ -229,17 +248,13 @@ def test_crypto_entry_uses_fractional_quantity_and_paper_market_order(tmp_path, 
     }
     bot._armed.set()
     mocker.patch(
-        "app.brokers.alpaca.paper_trading.calculate_indicators",
-        return_value={"data_sufficient": True, "indicators": {}},
-    )
-    mocker.patch(
-        "app.brokers.alpaca.paper_trading.generate_trend_momentum_signal",
+        "app.brokers.alpaca.paper_trading.generate_crypto_trend_signal",
         return_value={
             "direction": "long",
             "reason": "Señal alcista de prueba.",
             "entry_price": 73.5,
             "stop_loss": 70.5,
-            "take_profit": 78.0,
+            "take_profit": None,
         },
     )
 
@@ -272,7 +287,7 @@ def test_crypto_cycle_runs_when_equity_market_is_closed(tmp_path):
     bot._run_cycle()
 
     assert bot._client.get_market_clock()["is_open"] is False
-    assert bot._client.crypto_bar_requests == [("BTC/USD", "1Hour", 30)]
+    assert bot._client.crypto_bar_requests == [("BTC/USD", "1Hour", 90)]
     bot.close()
 
 
@@ -395,4 +410,225 @@ def test_crypto_position_is_closed_locally_when_stop_is_hit(tmp_path, mocker):
         assert order.order_type == "crypto_market_exit"
         assert order.status == "filled"
         assert managed_signal.status == "closed"
+    bot.close()
+
+
+def add_signal(bot, status="managed_position", symbol="BTC/USD"):
+    with Session(bot._engine) as session:
+        signal = TradingSignal(
+            symbol=symbol,
+            direction="long",
+            status=status,
+            rationale="Test",
+            entry_price=Decimal("100"),
+            stop_loss=Decimal("95"),
+        )
+        session.add(signal)
+        session.commit()
+        return signal.id
+
+
+def add_order(bot, signal_id, order_type, status, age=timedelta(0)):
+    with Session(bot._engine) as session:
+        order = Order(
+            signal_id=signal_id,
+            client_order_id=f"{order_type}-{status}-{signal_id}",
+            symbol="BTC/USD",
+            side="buy",
+            order_type=order_type,
+            status=status,
+            quantity=Decimal("1"),
+            submitted_at=datetime.now(timezone.utc) - age,
+        )
+        session.add(order)
+        session.commit()
+        return order.client_order_id
+
+
+def signal_status(bot, signal_id):
+    with Session(bot._engine) as session:
+        return session.get(TradingSignal, signal_id).status
+
+
+def manage(bot, now):
+    bot._manage_open_positions(
+        positions=bot._client.get_positions(),
+        open_orders=bot._client.get_open_orders(),
+        broker_orders=[],
+        market_open=False,
+        now=now,
+    )
+
+
+@pytest.fixture
+def held_btc(tmp_path, mocker):
+    bot = create_test_bot(tmp_path)
+    now = datetime.now(timezone.utc)
+    bot._client.crypto_bars = hourly_bars(now)
+    bot._client.crypto_latest_trade = {"price": 102.0, "timestamp": now.isoformat()}
+    bot._client.positions = [
+        {
+            "symbol": "BTC/USD",
+            "quantity": 0.5,
+            "side": "long",
+            "average_entry_price": 100.0,
+            "market_value": 51.0,
+        }
+    ]
+    bot._armed.set()
+    mocker.patch("app.brokers.alpaca.paper_trading.time_module.sleep")
+    signal = mocker.patch(
+        "app.brokers.alpaca.paper_trading.generate_crypto_trend_signal",
+        return_value={"direction": "none"},
+    )
+    yield bot, add_signal(bot), signal, now
+    bot.close()
+
+
+def test_crypto_position_gets_one_stop_at_the_broker(held_btc):
+    bot, signal_id, _, now = held_btc
+    manage(bot, now)
+
+    stop = bot._client.stop_orders[0]
+    assert stop["quantity"] == 0.5
+    assert stop["stop_price"] == 95.0
+    assert stop["limit_price"] == pytest.approx(93.1)
+    bot._client.open_orders = [
+        {
+            "id": "stop-1",
+            "client_order_id": stop["client_order_id"],
+            "symbol": "BTC/USD",
+            "status": "new",
+        }
+    ]
+    manage(bot, now)
+
+    assert len(bot._client.stop_orders) == 1
+    assert bot._client.submitted_orders == []
+    assert signal_status(bot, signal_id) == "managed_position"
+
+
+def test_trend_reversal_cancels_the_broker_stop_before_selling(held_btc):
+    bot, signal_id, signal, now = held_btc
+    signal.return_value = {"direction": "exit"}
+    bot._client.open_orders = [
+        {
+            "id": "stop-1",
+            "client_order_id": "pb-stop-btc",
+            "symbol": "BTC/USD",
+            "status": "new",
+        }
+    ]
+    manage(bot, now)
+
+    assert bot._client.open_orders == []
+    assert bot._client.submitted_orders[0]["side"] == "sell"
+    assert signal_status(bot, signal_id) == "closed"
+
+
+def test_exit_waits_while_the_broker_stop_is_still_open(held_btc, mocker):
+    bot, signal_id, signal, now = held_btc
+    signal.return_value = {"direction": "exit"}
+    bot._client.open_orders = [
+        {
+            "id": "stop-1",
+            "client_order_id": "pb-stop-btc",
+            "symbol": "BTC/USD",
+            "status": "pending_cancel",
+        }
+    ]
+    mocker.patch.object(bot._client, "cancel_order")
+    manage(bot, now)
+
+    assert bot._client.submitted_orders == []
+    assert signal_status(bot, signal_id) == "managed_position"
+
+
+def test_local_watch_continues_when_the_broker_rejects_the_stop(held_btc, mocker):
+    bot, signal_id, _, now = held_btc
+    mocker.patch.object(
+        bot._client,
+        "submit_crypto_stop_limit_order",
+        side_effect=AlpacaConnectionError("rechazado"),
+    )
+    manage(bot, now)
+
+    assert bot._armed.is_set()
+    assert signal_status(bot, signal_id) == "managed_position"
+
+
+def test_reconciliation_does_not_undo_the_state_of_a_managed_position(tmp_path):
+    bot = create_test_bot(tmp_path)
+    signal_id = add_signal(bot)
+    entry_id = add_order(bot, signal_id, "crypto_market", "filled")
+    bot._reconcile_orders(
+        [{"id": "b1", "client_order_id": entry_id, "status": "filled"}]
+    )
+    assert signal_status(bot, signal_id) == "managed_position"
+
+    stop_id = add_order(bot, signal_id, "crypto_stop_limit", "new", timedelta(days=20))
+    bot._reconcile_orders(
+        [{"id": "b2", "client_order_id": stop_id, "status": "filled"}]
+    )
+    assert signal_status(bot, signal_id) == "closed"
+    bot.close()
+
+
+def test_exit_that_never_reached_the_broker_is_retried(tmp_path):
+    bot = create_test_bot(tmp_path)
+    signal_id = add_signal(bot, "exit_pending")
+    add_order(
+        bot, signal_id, "crypto_market_exit", "submission_unknown", timedelta(hours=1)
+    )
+    bot._reconcile_orders([])
+
+    assert signal_status(bot, signal_id) == "managed_position"
+    bot.close()
+
+
+def test_daily_limit_counts_only_entries(tmp_path):
+    bot = create_test_bot(tmp_path)
+    signal_id = add_signal(bot)
+    add_order(bot, signal_id, "crypto_market", "filled")
+    add_order(bot, signal_id, "crypto_market", "rejected")
+    add_order(bot, signal_id, "crypto_market_exit", "filled")
+    add_order(bot, signal_id, "crypto_stop_limit", "new")
+    # Mediodía evita que la prueba dependa de la hora en que se ejecuta.
+    with Session(bot._engine) as session:
+        noon = datetime.now(timezone.utc).replace(hour=12)
+        for order in session.query(Order):
+            order.submitted_at = noon
+        session.commit()
+        assert bot._orders_today(session, noon) == 1
+    bot.close()
+
+
+def test_connection_errors_pause_only_after_repeated_failures(tmp_path):
+    bot = create_test_bot(tmp_path)
+    bot._armed.set()
+    for _ in range(2):
+        bot._handle_cycle_error(AlpacaConnectionError("sin red"))
+        assert bot._armed.is_set()
+    bot._handle_cycle_error(AlpacaConnectionError("sin red"))
+    assert not bot._armed.is_set()
+
+    bot._armed.set()
+    bot._consecutive_failures = 0
+    bot._handle_cycle_error(PaperBotError("orden sin confirmar"))
+    assert not bot._armed.is_set()
+    bot.close()
+
+
+def test_equity_entries_are_disabled_by_default(tmp_path, mocker):
+    bot = create_test_bot(tmp_path)
+    bot._active_symbols = ("SPY",)
+    bot._armed.set()
+    mocker.patch.object(bot._client, "get_market_clock", return_value={"is_open": True})
+    process = mocker.patch.object(bot, "_process_symbol")
+    bot._run_cycle()
+    process.assert_not_called()
+
+    bot._settings.equity_entries_enabled = True
+    bot._run_cycle()
+    process.assert_called_once()
     bot.close()

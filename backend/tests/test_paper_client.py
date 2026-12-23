@@ -531,15 +531,11 @@ def test_crypto_scanner_api_returns_read_only_signals(mocker):
         "bars": bars,
     }
     mocker.patch(
-        "app.main.calculate_indicators",
-        return_value={"data_sufficient": True, "indicators": {}},
-    )
-    mocker.patch(
-        "app.main.generate_trend_momentum_signal",
+        "app.main.generate_crypto_trend_signal",
         return_value={
             "direction": "none",
             "reason": "No hay señal.",
-            "failed_conditions": ["long:volume_confirmed"],
+            "failed_conditions": ["adx_confirmed"],
         },
     )
 
@@ -557,22 +553,22 @@ def test_crypto_scanner_api_returns_read_only_signals(mocker):
     assert response.json()["mode"] == "read_only"
     assert response.json()["news_included"] is False
     assert len(response.json()["symbols"]) == 3
-    assert response.json()["symbols"][0]["failed_conditions"] == [
-        "long:volume_confirmed"
-    ]
+    assert response.json()["symbols"][0]["failed_conditions"] == ["adx_confirmed"]
+    assert response.json()["symbols"][0]["timeframe"] == "4Hour"
     mock_client.return_value.get_crypto_historical_bars.assert_called()
     mock_client.return_value.submit_protected_market_order.assert_not_called()
 
 
 def test_crypto_backtest_api_is_read_only_and_uses_pair_precision(mocker):
     mock_client = mocker.patch("app.main.AlpacaPaperClient")
-    current_day = datetime.now(timezone.utc).replace(
+    today = datetime.now(timezone.utc).replace(
         hour=0,
         minute=0,
         second=0,
         microsecond=0,
     )
-    last_completed_day = current_day - timedelta(days=1)
+    first_hour = today - timedelta(days=1)
+    last_closed_bar = today - timedelta(hours=4)
     mock_client.return_value.get_crypto_assets.return_value = [
         {
             "symbol": "BTC/USD",
@@ -582,13 +578,20 @@ def test_crypto_backtest_api_is_read_only_and_uses_pair_precision(mocker):
     ]
     mock_client.return_value.get_crypto_historical_bars.return_value = {
         "symbol": "BTC/USD",
-        "timeframe": "1Day",
+        "timeframe": "1Hour",
         "feed": "us",
         "start": "2024-12-22T00:00:00+00:00",
         "end": "2026-12-22T00:00:00+00:00",
         "bars": [
-            {"timestamp": last_completed_day.isoformat()},
-            {"timestamp": current_day.isoformat()},
+            {
+                "timestamp": (first_hour + timedelta(hours=hour)).isoformat(),
+                "open": 100.0,
+                "high": 102.0,
+                "low": 98.0,
+                "close": 100.0,
+                "volume": 10.0,
+            }
+            for hour in range(24)
         ],
     }
     mock_backtest = mocker.patch(
@@ -613,10 +616,11 @@ def test_crypto_backtest_api_is_read_only_and_uses_pair_precision(mocker):
 
     assert response.status_code == 200
     assert response.json()["mode"] == "read_only"
-    assert response.json()["data_end"] == last_completed_day.isoformat()
-    assert mock_backtest.call_args.args[0] == [
-        {"timestamp": last_completed_day.isoformat()}
-    ]
+    assert response.json()["data_end"] == last_closed_bar.isoformat()
+    assert response.json()["timeframe"] == "4Hour"
+    bars = mock_backtest.call_args.args[0]
+    assert len(bars) == 6
+    assert bars[-1]["volume"] == 40.0
     config = mock_backtest.call_args.kwargs["config"]
     assert config.risk_per_trade == 0.01
     assert config.quantity_increment == 1e-9
@@ -690,3 +694,77 @@ def test_indicators_reject_invalid_ohlcv_data():
     with pytest.raises(ValueError, match="fuera de rango"):
         calculate_indicators(bars)
 
+
+
+def test_crypto_positions_and_orders_use_the_same_symbol_format(mocker):
+    mock_trading_client = patch_paper_trading_client(mocker)
+    mock_trading_client.return_value.get_all_positions.return_value = [
+        SimpleNamespace(
+            symbol="BTCUSD",
+            qty="0.5",
+            side=SimpleNamespace(value="long"),
+            avg_entry_price="100",
+            market_value="50",
+            cost_basis="50",
+            unrealized_pl="0",
+            unrealized_plpc="0",
+        )
+    ]
+    mock_trading_client.return_value.get_orders.return_value = [
+        SimpleNamespace(
+            id="1", client_order_id="a", symbol="BTCUSD", status="new"
+        )
+    ]
+    client = AlpacaPaperClient(valid_settings())
+
+    assert client.get_positions()[0]["symbol"] == "BTC/USD"
+    assert client.get_open_orders()[0]["symbol"] == "BTC/USD"
+    assert client.get_recent_orders()[0]["symbol"] == "BTC/USD"
+
+
+def test_crypto_stop_limit_order_is_a_gtc_sell(mocker):
+    mock_trading_client = patch_paper_trading_client(mocker)
+    mock_trading_client.return_value.submit_order.return_value = SimpleNamespace(
+        id="stop-1", client_order_id="pb-stop-1", status="new", qty="0.5"
+    )
+    client = AlpacaPaperClient(valid_settings())
+    client.submit_crypto_stop_limit_order(
+        symbol="BTC/USD",
+        quantity=0.5,
+        stop_price=95,
+        limit_price=93,
+        client_order_id="pb-stop-1",
+    )
+
+    request = mock_trading_client.return_value.submit_order.call_args.args[0]
+    assert request.type.value == "stop_limit"
+    assert request.side.value == "sell"
+    assert request.time_in_force.value == "gtc"
+    assert (request.stop_price, request.limit_price) == (95, 93)
+    with pytest.raises(ValueError, match="límite"):
+        client.submit_crypto_stop_limit_order(
+            symbol="BTC/USD",
+            quantity=0.5,
+            stop_price=95,
+            limit_price=96,
+            client_order_id="pb-stop-2",
+        )
+
+
+def test_equity_bracket_protection_survives_the_market_close(mocker):
+    mock_trading_client = patch_paper_trading_client(mocker)
+    mock_trading_client.return_value.submit_order.return_value = SimpleNamespace(
+        id="1", client_order_id="a", status="new", symbol="SPY", qty="1"
+    )
+    AlpacaPaperClient(valid_settings()).submit_protected_market_order(
+        symbol="SPY",
+        side="long",
+        quantity=1,
+        stop_loss=95,
+        take_profit=110,
+        client_order_id="a",
+    )
+
+    request = mock_trading_client.return_value.submit_order.call_args.args[0]
+    assert request.order_class.value == "bracket"
+    assert request.time_in_force.value == "gtc"

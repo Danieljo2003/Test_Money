@@ -30,6 +30,12 @@ from app.core.config import Settings
 from app.database.repository import save_backtest, save_news_articles
 from app.news.sentiment import analyze_news_article, deduplicate_articles
 from app.ml.predictor import train_calibrated_walk_forward_model
+from app.strategies.crypto_trend import (
+    CRYPTO_HISTORY_DAYS,
+    CRYPTO_TIMEFRAME,
+    completed_four_hour_bars,
+    generate_crypto_trend_signal,
+)
 from app.strategies.trend_momentum import generate_trend_momentum_signal
 
 app = FastAPI(
@@ -152,7 +158,7 @@ def get_crypto_assets() -> dict:
 
 @app.get("/api/crypto/scan")
 def scan_crypto_market() -> dict:
-    timeframe = "1Hour"
+    timeframe = CRYPTO_TIMEFRAME
     try:
         settings = Settings()
         client = AlpacaPaperClient(settings)
@@ -173,25 +179,17 @@ def scan_crypto_market() -> dict:
                 continue
             market_data = client.get_crypto_historical_bars(
                 symbol,
-                timeframe=timeframe,
-                days=30,
+                timeframe="1Hour",
+                days=CRYPTO_HISTORY_DAYS,
             )
-            bars = [
-                bar
-                for bar in market_data["bars"]
-                if datetime.fromisoformat(
-                    bar["timestamp"].replace("Z", "+00:00")
-                )
-                + timedelta(hours=1)
-                <= now
-            ]
+            bars = completed_four_hour_bars(market_data["bars"], now)
             if not bars:
                 results.append(
                     {
                         "symbol": symbol,
                         "timeframe": timeframe,
                         "direction": "none",
-                        "reason": "No hay velas horarias completas disponibles.",
+                        "reason": "No hay velas de 4 horas completas disponibles.",
                         "failed_conditions": ["no_completed_bars"],
                     }
                 )
@@ -199,14 +197,14 @@ def scan_crypto_market() -> dict:
             last_bar_time = datetime.fromisoformat(
                 bars[-1]["timestamp"].replace("Z", "+00:00")
             )
-            closed_at = last_bar_time + timedelta(hours=1)
-            if (now - closed_at).total_seconds() > 2 * 60 * 60:
+            closed_at = last_bar_time + timedelta(hours=4)
+            if (now - closed_at).total_seconds() > 6 * 60 * 60:
                 results.append(
                     {
                         "symbol": symbol,
                         "timeframe": timeframe,
                         "direction": "none",
-                        "reason": "La última vela horaria cerrada está desactualizada.",
+                        "reason": "La última vela de 4 horas cerrada está desactualizada.",
                         "failed_conditions": ["stale_bar"],
                         "last_bar_at": last_bar_time.isoformat(),
                         "last_close": bars[-1]["close"],
@@ -214,9 +212,7 @@ def scan_crypto_market() -> dict:
                     }
                 )
                 continue
-            signal = generate_trend_momentum_signal(
-                calculate_indicators(bars)
-            )
+            signal = generate_crypto_trend_signal(bars)
             results.append(
                 {
                     "symbol": symbol,
@@ -271,19 +267,12 @@ def run_crypto_backtest(
             )
         market_data = client.get_crypto_historical_bars(
             normalized_symbol,
-            timeframe="1Day",
+            timeframe="1Hour",
             days=days,
         )
-        now = datetime.now(timezone.utc)
-        completed_bars = [
-            bar
-            for bar in market_data["bars"]
-            if datetime.fromisoformat(
-                bar["timestamp"].replace("Z", "+00:00")
-            )
-            + timedelta(days=1)
-            <= now
-        ]
+        completed_bars = completed_four_hour_bars(
+            market_data["bars"], datetime.now(timezone.utc)
+        )
         config = CryptoBacktestConfig(
             initial_capital=initial_capital,
             risk_per_trade=risk_per_trade,
@@ -300,7 +289,7 @@ def run_crypto_backtest(
         return {
             "mode": "read_only",
             "symbol": market_data["symbol"],
-            "timeframe": market_data["timeframe"],
+            "timeframe": CRYPTO_TIMEFRAME,
             "feed": market_data["feed"],
             "data_start": market_data["start"],
             "data_end": (

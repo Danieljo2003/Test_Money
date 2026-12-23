@@ -47,7 +47,7 @@ def test_risk_manager_sizes_position_under_all_caps():
         ({"weekly_pnl": -2_000}, "pérdida semanal"),
         ({"high_watermark": 100_000, "equity": 94_000}, "drawdown"),
         ({"trades_today": 3}, "operaciones diarias"),
-        ({"open_positions": 2}, "posiciones simultáneas"),
+        ({"open_positions": 3}, "posiciones simultáneas"),
         ({"has_existing_position": True}, "posición abierta"),
     ],
 )
@@ -156,3 +156,19 @@ def test_risk_manager_blocks_fractional_order_below_asset_minimum():
 def test_invalid_risk_configuration_is_rejected():
     with pytest.raises(ValueError, match="no puede superar"):
         RiskConfig(max_risk_per_trade=0.02, max_daily_loss=0.01)
+
+
+def test_risk_manager_accepts_a_trade_without_profit_target():
+    decision = RiskManager().evaluate(
+        symbol="BTC/USD",
+        side="long",
+        entry_price=100,
+        stop_loss=95,
+        take_profit=None,
+        context=valid_context(),
+        quantity_increment=0.0001,
+        minimum_quantity=0.0001,
+    )
+
+    assert decision["allowed"] is True
+    assert decision["risk_reward_ratio"] is None

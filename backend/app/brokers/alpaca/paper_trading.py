@@ -2,14 +2,15 @@ import asyncio
 import hashlib
 import logging
 import threading
+import time as time_module
 from dataclasses import dataclass
 from datetime import date, datetime, time, timedelta, timezone
-from decimal import Decimal
+from decimal import ROUND_DOWN, Decimal
 from math import isfinite
 from typing import Any
 
-from sqlalchemy import func, select
-from sqlalchemy.exc import IntegrityError
+from sqlalchemy import func, or_, select
+from sqlalchemy.exc import IntegrityError, OperationalError
 from sqlalchemy.orm import Session
 
 from app.analysis.indicators import calculate_indicators
@@ -25,6 +26,12 @@ from app.database.models import BotControl, Order, RiskEvent, TradingSignal
 from app.database.session import create_database_engine
 from app.news.sentiment import analyze_news_article, deduplicate_articles
 from app.risk.manager import RiskConfig, RiskContext, RiskManager
+from app.services.notification_service import notification_service
+from app.strategies.crypto_trend import (
+    CRYPTO_HISTORY_DAYS,
+    completed_four_hour_bars,
+    generate_crypto_trend_signal,
+)
 from app.strategies.trend_momentum import generate_trend_momentum_signal
 
 
@@ -34,6 +41,24 @@ MAX_BAR_AGE_SECONDS = 360
 MAX_TRADE_AGE_SECONDS = 60
 MAX_CRYPTO_BAR_AGE_SECONDS = 2 * 60 * 60
 CRYPTO_FEE_RATE_PER_SIDE = 0.0025
+MAX_CONSECUTIVE_FAILURES = 3
+# Una salida no puede esperar a un precio tan fresco como una entrada.
+MAX_EXIT_TRADE_AGE_SECONDS = 15 * 60
+NO_FILL_CONFIRMATION_SECONDS = 10 * 60
+# Margen bajo el stop para que la orden límite se ejecute en caídas rápidas.
+CRYPTO_STOP_LIMIT_OFFSET = 0.02
+CANCEL_CONFIRMATION_ATTEMPTS = 5
+PROTECTIVE_ORDER_PREFIX = "pb-stop-"
+PROTECTIVE_ORDER_TYPE = "crypto_stop_limit"
+ENTRY_ORDER_TYPES = ("market_bracket", "crypto_market")
+EXIT_ORDER_TYPES = ("market_exit", "crypto_market_exit")
+NOT_EXECUTED_STATUSES = (
+    "cancelled_before_submit",
+    "not_submitted",
+    "canceled",
+    "rejected",
+    "expired",
+)
 PAPER_TEST_ORDER_PREFIX = "paper-test-1usd-spy-"
 NEWS_EVENT_BLOCKS = frozenset(
     {"earnings", "merger_acquisition", "regulatory", "executive", "macro"}
@@ -72,6 +97,7 @@ class PaperTradingBot:
             raise PaperBotError("DATABASE_URL es requerido para habilitar el bot.")
         client.verify_paper_environment()
         self._client = client
+        self._settings = settings
         self._engine = create_database_engine(settings.database_url)
         self._custom_risk_manager = risk_manager
         self._risk_manager = risk_manager or RiskManager()
@@ -80,6 +106,7 @@ class PaperTradingBot:
         self._task: asyncio.Task[None] | None = None
         self._last_cycle: datetime | None = None
         self._last_error: str | None = None
+        self._consecutive_failures = 0
         self._last_decision: str = "El bot está pausado."
         self._last_order: dict[str, Any] | None = None
         self._active_symbols: tuple[str, ...] = ()
@@ -88,6 +115,19 @@ class PaperTradingBot:
 
     def close(self) -> None:
         self._engine.dispose()
+
+    def _notify(self, title: str, message: str) -> None:
+        """Avisa por Telegram sin retrasar ni detener el ciclo de operación."""
+        if not self._settings.has_telegram_credentials():
+            return
+
+        def send() -> None:
+            try:
+                notification_service.send_alert(title, message, channel="telegram")
+            except Exception as exc:
+                logger.error("No se pudo enviar el aviso: %s", type(exc).__name__)
+
+        threading.Thread(target=send, daemon=True).start()
 
     def _control_state(self, equity: float, today: date) -> RiskState:
         week_start = today - timedelta(days=today.weekday())
@@ -201,7 +241,11 @@ class PaperTradingBot:
         day_start = datetime.combine(now.date(), time.min, tzinfo=timezone.utc)
         return int(
             session.scalar(
-                select(func.count(Order.id)).where(Order.submitted_at >= day_start)
+                select(func.count(Order.id)).where(
+                    Order.submitted_at >= day_start,
+                    Order.order_type.in_(ENTRY_ORDER_TYPES),
+                    Order.status.not_in(NOT_EXECUTED_STATUSES),
+                )
             )
             or 0
         )
@@ -215,7 +259,7 @@ class PaperTradingBot:
         quantity: float,
         entry: float,
         stop: float,
-        target: float,
+        target: float | None,
         bar_timestamp: datetime,
         rationale: str,
         order_type: str = "market_bracket",
@@ -232,7 +276,7 @@ class PaperTradingBot:
                 rationale=rationale,
                 entry_price=Decimal(str(entry)),
                 stop_loss=Decimal(str(stop)),
-                take_profit=Decimal(str(target)),
+                take_profit=None if target is None else Decimal(str(target)),
                 data_timestamp=bar_timestamp,
             )
             session.add(signal)
@@ -246,7 +290,7 @@ class PaperTradingBot:
                     order_type=order_type,
                     status="pending_submission",
                     quantity=Decimal(str(quantity)),
-                    limit_price=Decimal(str(target)),
+                    limit_price=None if target is None else Decimal(str(target)),
                     stop_price=Decimal(str(stop)),
                     submitted_at=datetime.now(timezone.utc),
                 )
@@ -354,40 +398,90 @@ class PaperTradingBot:
             "rejected": "rejected",
             "expired": "expired",
         }
+        now = datetime.now(timezone.utc)
         with Session(self._engine) as session:
+            # El orden importa: la entrada se aplica antes que su salida.
             local_orders = session.scalars(
-                select(Order).where(
-                    Order.submitted_at
-                    >= datetime.now(timezone.utc) - timedelta(days=7)
+                select(Order)
+                .where(
+                    or_(
+                        Order.submitted_at >= now - timedelta(days=7),
+                        Order.status.not_in(("filled", *NOT_EXECUTED_STATUSES)),
+                    )
                 )
-            )
+                .order_by(Order.id)
+            ).all()
             for local_order in local_orders:
                 broker_order = orders_by_client_id.get(local_order.client_order_id)
+                signal = session.get(TradingSignal, local_order.signal_id)
                 if broker_order is None:
+                    self._release_unconfirmed_exit(local_order, signal, now)
                     continue
                 local_order.broker_order_id = broker_order["id"]
                 local_order.status = broker_order["status"]
-                signal = session.get(TradingSignal, local_order.signal_id)
-                if signal:
-                    if local_order.order_type in {
-                        "market_exit",
-                        "crypto_market_exit",
+                if signal is None:
+                    continue
+                if local_order.order_type == PROTECTIVE_ORDER_TYPE:
+                    if broker_order["status"] == "filled":
+                        signal.status = "closed"
+                elif local_order.order_type in EXIT_ORDER_TYPES:
+                    if broker_order["status"] == "filled":
+                        signal.status = "closed"
+                    elif signal.status == "closed":
+                        continue
+                    elif broker_order["status"] in {
+                        "canceled",
+                        "rejected",
+                        "expired",
                     }:
-                        if broker_order["status"] == "filled":
-                            signal.status = "closed"
-                        elif broker_order["status"] in {
-                            "canceled",
-                            "rejected",
-                            "expired",
-                        }:
-                            signal.status = "managed_position"
-                        else:
-                            signal.status = "exit_pending"
+                        signal.status = "managed_position"
                     else:
-                        signal.status = signal_statuses.get(
-                            broker_order["status"],
-                            "submitted",
-                        )
+                        signal.status = "exit_pending"
+                elif signal.status not in {
+                    "managed_position",
+                    "exit_pending",
+                    "closed",
+                }:
+                    signal.status = signal_statuses.get(
+                        broker_order["status"],
+                        "submitted",
+                    )
+            session.commit()
+
+    @staticmethod
+    def _release_unconfirmed_exit(
+        order: Order,
+        signal: TradingSignal | None,
+        now: datetime,
+    ) -> None:
+        """Reintenta una salida que nunca llegó a Alpaca en vez de abandonarla."""
+        if (
+            order.order_type not in EXIT_ORDER_TYPES
+            or order.status not in {"submission_unknown", "pending_submission"}
+            or order.submitted_at is None
+        ):
+            return
+        submitted_at = order.submitted_at
+        if submitted_at.tzinfo is None:
+            submitted_at = submitted_at.replace(tzinfo=timezone.utc)
+        if (now - submitted_at).total_seconds() < NO_FILL_CONFIRMATION_SECONDS:
+            return
+        order.status = "not_submitted"
+        if signal is not None and signal.status == "exit_pending":
+            signal.status = "managed_position"
+
+    def _close_orphan_signals(self, positions: list[dict[str, Any]]) -> None:
+        """Cierra el registro de posiciones que ya no existen en Alpaca."""
+        held = {position["symbol"] for position in positions}
+        with Session(self._engine) as session:
+            signals = session.scalars(
+                select(TradingSignal).where(
+                    TradingSignal.status.in_(("managed_position", "exit_pending"))
+                )
+            ).all()
+            for signal in signals:
+                if signal.symbol not in held:
+                    signal.status = "closed"
             session.commit()
 
     @staticmethod
@@ -452,7 +546,10 @@ class PaperTradingBot:
             days=10,
         )
         bar_checked_at = datetime.now(timezone.utc)
-        bars = market_data["bars"]
+        # La última barra suele estar abierta: su cierre y volumen aún cambian.
+        bars = self._completed_bars(
+            market_data["bars"], bar_checked_at, timedelta(minutes=5)
+        )
         if not bars:
             self._log_decision(
                 symbol=symbol,
@@ -463,7 +560,9 @@ class PaperTradingBot:
         bar_timestamp = datetime.fromisoformat(bars[-1]["timestamp"])
         if bar_timestamp.tzinfo is None:
             bar_timestamp = bar_timestamp.replace(tzinfo=timezone.utc)
-        bar_age = (bar_checked_at - bar_timestamp).total_seconds()
+        bar_age = (
+            bar_checked_at - (bar_timestamp + timedelta(minutes=5))
+        ).total_seconds()
         if bar_age < 0 or bar_age > MAX_BAR_AGE_SECONDS:
             self._log_decision(
                 symbol=symbol,
@@ -622,13 +721,13 @@ class PaperTradingBot:
                 take_profit=target,
                 client_order_id=client_order_id,
             )
-        except AlpacaConnectionError:
+        except AlpacaConnectionError as exc:
             self._update_order(
                 client_order_id,
                 status="submission_unknown",
                 signal_status="review_required",
             )
-            raise
+            raise PaperBotError(str(exc)) from exc
         self._update_order(
             client_order_id,
             status=result["status"],
@@ -637,6 +736,11 @@ class PaperTradingBot:
         )
         self._last_order = result
         self._last_decision = f"Orden Paper enviada para {symbol}."
+        self._notify(
+            "Orden Paper",
+            f"{direction.upper()} {symbol} × {int(decision['quantity'])} a ~{entry}. "
+            f"Stop {stop}, objetivo {target}.",
+        )
         positions.append(
             {
                 "symbol": symbol,
@@ -647,16 +751,57 @@ class PaperTradingBot:
         open_orders.append({"symbol": symbol})
 
     @staticmethod
-    def _completed_crypto_bars(bars: list[dict[str, Any]], now: datetime) -> list[dict[str, Any]]:
+    def _completed_bars(
+        bars: list[dict[str, Any]],
+        now: datetime,
+        duration: timedelta,
+    ) -> list[dict[str, Any]]:
         return [
             bar
             for bar in bars
-            if datetime.fromisoformat(
-                bar["timestamp"].replace("Z", "+00:00")
-            )
-            + timedelta(hours=1)
+            if datetime.fromisoformat(bar["timestamp"].replace("Z", "+00:00"))
+            + duration
             <= now
         ]
+
+    def _load_crypto_signal(
+        self,
+        symbol: str,
+        now: datetime,
+    ) -> tuple[dict[str, Any], datetime] | None:
+        """Devuelve la señal de 4 horas y el inicio de la vela evaluada."""
+        market_data = self._client.get_crypto_historical_bars(
+            symbol,
+            timeframe="1Hour",
+            days=CRYPTO_HISTORY_DAYS,
+        )
+        hourly = self._completed_bars(market_data["bars"], now, timedelta(hours=1))
+        if not hourly:
+            self._log_decision(
+                symbol=symbol,
+                decision="blocked",
+                reason="No hay velas horarias cerradas para analizar el par cripto.",
+            )
+            return None
+        closed_at = datetime.fromisoformat(
+            hourly[-1]["timestamp"].replace("Z", "+00:00")
+        ) + timedelta(hours=1)
+        age = (now - closed_at).total_seconds()
+        if age > MAX_CRYPTO_BAR_AGE_SECONDS:
+            self._log_decision(
+                symbol=symbol,
+                decision="blocked",
+                reason="Las velas horarias cripto están desactualizadas.",
+                details={"data_age_seconds": age},
+            )
+            return None
+        bars = completed_four_hour_bars(hourly, now)
+        if not bars:
+            return None
+        return (
+            generate_crypto_trend_signal(bars),
+            datetime.fromisoformat(bars[-1]["timestamp"]),
+        )
 
     def _active_signal(self, symbol: str, *, include_filled: bool) -> dict[str, Any] | None:
         statuses = ["managed_position", "exit_pending"]
@@ -859,13 +1004,13 @@ class PaperTradingBot:
                 client_order_id=client_order_id,
                 crypto=is_crypto,
             )
-        except AlpacaConnectionError:
+        except AlpacaConnectionError as exc:
             self._update_order(
                 client_order_id,
                 status="submission_unknown",
                 signal_status="exit_pending",
             )
-            raise
+            raise PaperBotError(str(exc)) from exc
         status = result["status"]
         self._update_order(
             client_order_id,
@@ -875,6 +1020,168 @@ class PaperTradingBot:
         )
         self._last_order = result
         self._last_decision = f"Salida Paper enviada para {symbol}: {reason}."
+        self._notify("Venta Paper", f"{symbol} × {quantity}. Motivo: {reason}.")
+
+    def _crypto_spec(self, symbol: str) -> dict[str, Any]:
+        return self._crypto_asset_specs.get(symbol, {})
+
+    @staticmethod
+    def _round_down(value: float, increment: float) -> float:
+        step = Decimal(str(increment))
+        units = (Decimal(str(value)) / step).to_integral_value(rounding=ROUND_DOWN)
+        return float(units * step)
+
+    def _place_protective_stop(
+        self,
+        *,
+        symbol: str,
+        quantity: float,
+        signal: dict[str, Any],
+        now: datetime,
+    ) -> None:
+        """Deja el stop en Alpaca; si falla, sigue la vigilancia local."""
+        spec = self._crypto_spec(symbol)
+        quantity = self._round_down(quantity, spec.get("min_trade_increment", 1e-9))
+        price_step = spec.get("price_increment", 0.01)
+        stop_price = self._round_down(signal["stop_loss"], price_step)
+        limit_price = self._round_down(
+            signal["stop_loss"] * (1 - CRYPTO_STOP_LIMIT_OFFSET), price_step
+        )
+        if (
+            quantity <= 0
+            or quantity < spec.get("min_order_size", 0.0)
+            or limit_price <= 0
+        ):
+            return
+        client_order_id = (
+            f"{PROTECTIVE_ORDER_PREFIX}{symbol.lower().replace('/', '-')}"
+            f"-{signal['id']}-{now.strftime('%Y%m%d%H%M%S')}"
+        )
+        try:
+            result = self._client.submit_crypto_stop_limit_order(
+                symbol=symbol,
+                quantity=quantity,
+                stop_price=stop_price,
+                limit_price=limit_price,
+                client_order_id=client_order_id,
+            )
+        except AlpacaConnectionError as exc:
+            self._log_decision(
+                symbol=symbol,
+                decision="blocked",
+                reason=(
+                    f"No se pudo dejar el stop de {symbol} en Alpaca; "
+                    "se mantiene la vigilancia local."
+                ),
+                details={"error": str(exc)},
+            )
+            return
+        with Session(self._engine) as session:
+            session.add(
+                Order(
+                    signal_id=signal["id"],
+                    client_order_id=client_order_id,
+                    broker_order_id=result["id"],
+                    symbol=symbol,
+                    side="sell",
+                    order_type=PROTECTIVE_ORDER_TYPE,
+                    status=result["status"],
+                    quantity=Decimal(str(quantity)),
+                    limit_price=Decimal(str(limit_price)),
+                    stop_price=Decimal(str(stop_price)),
+                    submitted_at=datetime.now(timezone.utc),
+                )
+            )
+            session.commit()
+        self._last_decision = f"Stop de {symbol} activo en Alpaca."
+
+    def _release_protective_stop(
+        self,
+        symbol: str,
+        orders: list[dict[str, Any]],
+    ) -> float | None:
+        """Cancela el stop y devuelve la cantidad que sigue en la posición.
+
+        Alpaca reserva la cantidad mientras el stop está abierto, así que la
+        venta solo se envía cuando la cancelación está confirmada.
+        """
+        for order in orders:
+            self._client.cancel_order(order["id"])
+        order_ids = {order["id"] for order in orders}
+        for attempt in range(CANCEL_CONFIRMATION_ATTEMPTS):
+            if order_ids.isdisjoint(
+                order["id"] for order in self._client.get_open_orders()
+            ):
+                break
+            if attempt < CANCEL_CONFIRMATION_ATTEMPTS - 1:
+                time_module.sleep(1)
+        else:
+            return None
+        return next(
+            (
+                float(position["quantity"])
+                for position in self._client.get_positions()
+                if position["symbol"] == symbol
+            ),
+            None,
+        )
+
+    def _manage_crypto_position(
+        self,
+        *,
+        position: dict[str, Any],
+        signal: dict[str, Any],
+        protective_orders: list[dict[str, Any]],
+        now: datetime,
+    ) -> None:
+        symbol = position["symbol"]
+        latest_trade = self._client.get_crypto_latest_trade(symbol)
+        trade_age = (
+            datetime.now(timezone.utc)
+            - datetime.fromisoformat(latest_trade["timestamp"].replace("Z", "+00:00"))
+        ).total_seconds()
+        exit_reason = None
+        if 0 <= trade_age <= MAX_EXIT_TRADE_AGE_SECONDS:
+            price = float(latest_trade["price"])
+            if signal["stop_loss"] is not None and price <= signal["stop_loss"]:
+                exit_reason = "stop_loss"
+            elif signal["take_profit"] is not None and price >= signal["take_profit"]:
+                exit_reason = "take_profit"
+        if exit_reason is None:
+            loaded = self._load_crypto_signal(symbol, now)
+            if loaded and loaded[0]["direction"] == "exit":
+                exit_reason = "technical_trend_reversal"
+
+        if exit_reason is None:
+            if not protective_orders and signal["stop_loss"] is not None:
+                self._place_protective_stop(
+                    symbol=symbol,
+                    quantity=float(position["quantity"]),
+                    signal=signal,
+                    now=now,
+                )
+            return
+
+        quantity: float | None = float(position["quantity"])
+        if protective_orders:
+            quantity = self._release_protective_stop(symbol, protective_orders)
+            if quantity is None:
+                self._log_decision(
+                    symbol=symbol,
+                    decision="blocked",
+                    reason=(
+                        f"Salida de {symbol} en espera: el stop de Alpaca se "
+                        "ejecutó o sigue cancelándose."
+                    ),
+                )
+                return
+        self._submit_position_exit(
+            symbol=symbol,
+            quantity=quantity,
+            signal_id=signal["id"],
+            reason=exit_reason,
+            timestamp=now.replace(second=0, microsecond=0),
+        )
 
     def _manage_open_positions(
         self,
@@ -885,7 +1192,13 @@ class PaperTradingBot:
         market_open: bool,
         now: datetime,
     ) -> None:
-        open_symbols = {item["symbol"] for item in open_orders}
+        protective_orders: dict[str, list[dict[str, Any]]] = {}
+        open_symbols = set()
+        for order in open_orders:
+            if order.get("client_order_id", "").startswith(PROTECTIVE_ORDER_PREFIX):
+                protective_orders.setdefault(order["symbol"], []).append(order)
+            else:
+                open_symbols.add(order["symbol"])
         for position in positions:
             if not self._armed.is_set():
                 return
@@ -911,33 +1224,14 @@ class PaperTradingBot:
                 continue
 
             if symbol in CRYPTO_SCANNER_SYMBOLS:
-                market_data = self._client.get_crypto_historical_bars(
-                    symbol,
-                    timeframe="1Hour",
-                    days=30,
+                self._manage_crypto_position(
+                    position=position,
+                    signal=signal,
+                    protective_orders=protective_orders.get(symbol, []),
+                    now=now,
                 )
-                bars = self._completed_crypto_bars(market_data["bars"], now)
-                if not bars:
-                    self._log_decision(
-                        symbol=symbol,
-                        decision="blocked",
-                        reason="No hay velas horarias cerradas para gestionar la posición cripto.",
-                    )
-                    continue
-                closed_at = datetime.fromisoformat(
-                    bars[-1]["timestamp"].replace("Z", "+00:00")
-                ) + timedelta(hours=1)
-                if (now - closed_at).total_seconds() > MAX_CRYPTO_BAR_AGE_SECONDS:
-                    self._log_decision(
-                        symbol=symbol,
-                        decision="blocked",
-                        reason="Las velas horarias cripto están desactualizadas; no se evaluó la salida.",
-                    )
-                    continue
-                latest_trade = self._client.get_crypto_latest_trade(symbol)
-                trade_checked_at = datetime.now(timezone.utc)
-                analysis = calculate_indicators(bars)
-            elif symbol == "SPY" and market_open:
+                continue
+            if symbol == "SPY" and market_open:
                 market_data = self._client.get_historical_bars(
                     symbol,
                     timeframe="5Min",
@@ -1021,32 +1315,12 @@ class PaperTradingBot:
     ) -> None:
         if not self._armed.is_set():
             return
-        market_data = self._client.get_crypto_historical_bars(
-            symbol,
-            timeframe="1Hour",
-            days=30,
-        )
-        bars = self._completed_crypto_bars(market_data["bars"], now)
-        if not bars:
-            self._log_decision(
-                symbol=symbol,
-                decision="blocked",
-                reason="No hay velas horarias cerradas para analizar el par cripto.",
-            )
+        if symbol in {item["symbol"] for item in (*positions, *open_orders)}:
             return
-        last_bar_time = datetime.fromisoformat(
-            bars[-1]["timestamp"].replace("Z", "+00:00")
-        )
-        closed_at = last_bar_time + timedelta(hours=1)
-        if (now - closed_at).total_seconds() > MAX_CRYPTO_BAR_AGE_SECONDS:
-            self._log_decision(
-                symbol=symbol,
-                decision="blocked",
-                reason="Las velas horarias cripto están desactualizadas.",
-                details={"data_age_seconds": (now - closed_at).total_seconds()},
-            )
+        loaded = self._load_crypto_signal(symbol, now)
+        if loaded is None:
             return
-        signal = generate_trend_momentum_signal(calculate_indicators(bars))
+        signal, last_bar_time = loaded
         if signal["direction"] != "long":
             return
 
@@ -1067,10 +1341,8 @@ class PaperTradingBot:
 
         entry = float(latest_trade["price"])
         stop_distance = float(signal["entry_price"]) - float(signal["stop_loss"])
-        target_distance = float(signal["take_profit"]) - float(signal["entry_price"])
         stop = entry - stop_distance
-        target = entry + target_distance
-        if stop <= 0 or not stop < entry < target:
+        if not 0 < stop < entry:
             self._log_decision(
                 symbol=symbol,
                 decision="blocked",
@@ -1109,7 +1381,7 @@ class PaperTradingBot:
             side="long",
             entry_price=entry,
             stop_loss=stop,
-            take_profit=target,
+            take_profit=None,
             context=risk_context,
             quantity_increment=asset["min_trade_increment"],
             minimum_quantity=asset["min_order_size"],
@@ -1133,11 +1405,11 @@ class PaperTradingBot:
             quantity=quantity,
             entry=entry,
             stop=stop,
-            target=target,
+            target=None,
             bar_timestamp=last_bar_time,
             rationale=(
-                f"{signal['reason']} Salidas locales cada 5 minutos: "
-                "stop ATR x2, objetivo ATR x3 o señal bajista."
+                f"{signal['reason']} Salida por stop de 3 ATR o cambio a "
+                "tendencia bajista; sin objetivo de ganancia."
             ),
             order_type="crypto_market",
         ):
@@ -1163,13 +1435,13 @@ class PaperTradingBot:
                 client_order_id=client_order_id,
                 crypto=True,
             )
-        except AlpacaConnectionError:
+        except AlpacaConnectionError as exc:
             self._update_order(
                 client_order_id,
                 status="submission_unknown",
                 signal_status="review_required",
             )
-            raise
+            raise PaperBotError(str(exc)) from exc
         self._update_order(
             client_order_id,
             status=result["status"],
@@ -1178,6 +1450,10 @@ class PaperTradingBot:
         )
         self._last_order = result
         self._last_decision = f"Orden Paper enviada para {symbol}."
+        self._notify(
+            "Compra Paper",
+            f"{symbol} × {quantity} a ~{entry}. Stop {stop:.2f}.",
+        )
         positions.append(
             {
                 "symbol": symbol,
@@ -1211,6 +1487,7 @@ class PaperTradingBot:
         open_orders = self._client.get_open_orders()
         broker_orders = self._client.get_recent_orders(days=30)
         self._reconcile_orders(broker_orders)
+        self._close_orphan_signals(positions)
         self._last_decision = "Ciclo completado; no hubo señal válida para operar."
         self._manage_open_positions(
             positions=positions,
@@ -1221,7 +1498,14 @@ class PaperTradingBot:
         )
         position_symbols = {item["symbol"] for item in positions}
         pending_symbols = sorted(
-            {item["symbol"] for item in open_orders} - position_symbols
+            {
+                item["symbol"]
+                for item in open_orders
+                if not item.get("client_order_id", "").startswith(
+                    PROTECTIVE_ORDER_PREFIX
+                )
+            }
+            - position_symbols
         )
         if pending_symbols:
             self._last_decision = (
@@ -1230,7 +1514,7 @@ class PaperTradingBot:
             )
             self._last_cycle = now
             return
-        if clock["is_open"]:
+        if clock["is_open"] and self._settings.equity_entries_enabled:
             for symbol in self._active_symbols:
                 if not self._armed.is_set():
                     break
@@ -1254,20 +1538,44 @@ class PaperTradingBot:
             )
         self._last_cycle = now
 
+    def _handle_cycle_error(self, exc: Exception) -> None:
+        """Tolera cortes breves; pausa ante errores repetidos o ambiguos.
+
+        Pausar por un solo corte de red dejaría las posiciones sin vigilancia.
+        """
+        self._last_error = (
+            str(exc)
+            if isinstance(exc, (AlpacaConnectionError, PaperBotError, ValueError))
+            else f"Fallo interno ({type(exc).__name__}); consulte los logs locales."
+        )
+        self._consecutive_failures += 1
+        transient = isinstance(exc, (AlpacaConnectionError, OperationalError))
+        if transient and self._consecutive_failures < MAX_CONSECUTIVE_FAILURES:
+            self._last_decision = (
+                "Fallo temporal de conexión "
+                f"({self._consecutive_failures}/{MAX_CONSECUTIVE_FAILURES}); "
+                "se reintentará en el próximo ciclo."
+            )
+            logger.warning("Paper bot will retry after %s", type(exc).__name__)
+            return
+        self._last_decision = "Bot pausado por un error de seguridad o conexión."
+        self._armed.clear()
+        logger.error("Paper bot paused after %s", type(exc).__name__)
+        self._notify(
+            "Bot Paper pausado",
+            f"{self._last_error} Las posiciones abiertas necesitan revisión.",
+        )
+
     async def _run(self) -> None:
         while self._armed.is_set():
             try:
                 await asyncio.to_thread(self._run_cycle)
+                self._consecutive_failures = 0
+                self._last_error = None
             except Exception as exc:
-                self._last_error = (
-                    str(exc)
-                    if isinstance(exc, (AlpacaConnectionError, PaperBotError, ValueError))
-                    else f"Fallo interno ({type(exc).__name__}); consulte los logs locales."
-                )
-                self._last_decision = "Bot pausado por un error de seguridad o conexión."
-                self._armed.clear()
-                logger.error("Paper bot paused after %s", type(exc).__name__)
-                break
+                self._handle_cycle_error(exc)
+                if not self._armed.is_set():
+                    break
             if self._armed.is_set():
                 self._wake.clear()
                 try:
@@ -1320,6 +1628,7 @@ class PaperTradingBot:
         self._configure_risk_manager(state.aggression_level)
         await asyncio.to_thread(self._client.verify_paper_environment)
         self._last_error = None
+        self._consecutive_failures = 0
         self._wake.clear()
         self._armed.set()
         self._task = asyncio.create_task(self._run())
@@ -1423,6 +1732,7 @@ class PaperTradingBot:
                 else sorted(INITIAL_SYMBOLS)
             ),
             "crypto_symbols": list(self._active_crypto_symbols),
+            "equity_entries_enabled": self._settings.equity_entries_enabled,
             "crypto_trading_enabled": bool(self._active_crypto_symbols),
             "managed_positions": list(managed_positions.values()),
             "last_cycle": self._last_cycle.isoformat() if self._last_cycle else None,
