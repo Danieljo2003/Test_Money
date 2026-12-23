@@ -4,7 +4,7 @@ import logging
 import threading
 import time as time_module
 from collections.abc import Callable
-from dataclasses import dataclass, replace
+from dataclasses import asdict, dataclass, replace
 from datetime import date, datetime, time, timedelta, timezone
 from decimal import ROUND_DOWN, Decimal
 from math import isfinite
@@ -50,7 +50,8 @@ from app.strategies.equity_breakout import (
     generate_equity_breakout_signal,
     parse_timestamp,
 )
-from app.strategies import candle_patterns, intraday_impulse
+from app.strategies import candle_patterns, intraday_impulse, profit_protection
+from app.strategies.profit_protection import ProtectionRules
 from app.strategies.trend_momentum import generate_trend_momentum_signal
 
 
@@ -71,6 +72,8 @@ CRYPTO_STOP_LIMIT_OFFSET = 0.02
 CANCEL_CONFIRMATION_ATTEMPTS = 5
 # Las órdenes a mercado se ejecutan en 1 o 2 segundos.
 FILL_WAIT_SECONDS = 3
+# Entre velas se vigilan las operaciones que protegen su ganancia.
+WATCH_INTERVAL_SECONDS = 15
 TRADE_NOTICE_EVENT = "trade_notice"
 NASDAQ_SYMBOL = "QQQ"
 PROTECTIVE_ORDER_PREFIX = "pb-stop-"
@@ -100,6 +103,8 @@ class IntradayStrategy:
     # Solo abre si la última vela del Nasdaq (QQQ) va en la misma dirección.
     follows_nasdaq: bool
     risk: RiskConfig
+    # Sale además con los números de ProtectionRules, revisados entre velas.
+    protects_profit: bool = False
 
 
 # Modos que se eligen en el panel. Solo cambian las compras y ventas nuevas: las
@@ -107,11 +112,21 @@ class IntradayStrategy:
 TREND_MODE = "trend"
 INTRADAY_MODE = "long_short"
 CANDLES_MODE = "candles"
+PROTECTED_MODE = "protected"
 TRADING_MODES = {
     TREND_MODE: "Tendencia: ruptura de máximos en velas de 5 minutos.",
     INTRADAY_MODE: "Sube o baja: impulso del día en largo y en corto.",
     CANDLES_MODE: "Velas: patrones de velas de 5 minutos en largo y en corto.",
+    PROTECTED_MODE: "Protegido: entra como Velas y sale por pérdida, ganancia o tiempo.",
 }
+CANDLES_STRATEGY = IntradayStrategy(
+    rationale_prefix=candle_patterns.RATIONALE_PREFIX,
+    generate_signal=candle_patterns.generate_candle_pattern_signal,
+    exits_on_day_average=False,
+    follows_nasdaq=True,
+    # Es el modo más arriesgado: en la simulación llegó a caer 28%.
+    risk=replace(EQUITY_BREAKOUT_RISK, max_trades_per_day=15, max_drawdown=0.35),
+)
 # Modos que abren y cierran el mismo día, en largo y en corto.
 INTRADAY_STRATEGIES = {
     INTRADAY_MODE: IntradayStrategy(
@@ -121,15 +136,11 @@ INTRADAY_STRATEGIES = {
         follows_nasdaq=False,
         risk=replace(EQUITY_BREAKOUT_RISK, max_trades_per_day=10),
     ),
-    CANDLES_MODE: IntradayStrategy(
-        rationale_prefix=candle_patterns.RATIONALE_PREFIX,
-        generate_signal=candle_patterns.generate_candle_pattern_signal,
-        exits_on_day_average=False,
-        follows_nasdaq=True,
-        # Es el modo más arriesgado: en la simulación llegó a caer 28%.
-        risk=replace(
-            EQUITY_BREAKOUT_RISK, max_trades_per_day=15, max_drawdown=0.35
-        ),
+    CANDLES_MODE: CANDLES_STRATEGY,
+    PROTECTED_MODE: replace(
+        CANDLES_STRATEGY,
+        rationale_prefix=profit_protection.RATIONALE_PREFIX,
+        protects_profit=True,
     ),
 }
 MODE_STRATEGY_PREFIX = "bot_mode_"
@@ -169,6 +180,15 @@ class RiskState:
     aggression_level: int
 
 
+@dataclass
+class WatchedPosition:
+    opened_at: datetime
+    best_result: float = 0.0
+    # Se conserva para terminar la salida aunque el precio cambie mientras
+    # Alpaca cancela el stop.
+    exit_reason: str | None = None
+
+
 class PaperTradingBot:
     def __init__(
         self,
@@ -201,6 +221,7 @@ class PaperTradingBot:
         self._shortable_symbols: frozenset[str] = frozenset()
         self._active_crypto_symbols: tuple[str, ...] = ()
         self._crypto_asset_specs: dict[str, dict[str, Any]] = {}
+        self._watched: dict[str, WatchedPosition] = {}
 
     def close(self) -> None:
         self._engine.dispose()
@@ -424,6 +445,32 @@ class PaperTradingBot:
             raise ValueError(f"Modo no permitido; opciones: {', '.join(TRADING_MODES)}")
         await asyncio.to_thread(self._persist_mode, mode)
         self._last_decision = "Modo guardado; el bot continúa pausado."
+        return self.status()
+
+    def _protection_rules(self) -> ProtectionRules:
+        with Session(self._engine) as session:
+            parameters = session.scalar(
+                select(Strategy.parameters).where(
+                    Strategy.name == f"{MODE_STRATEGY_PREFIX}{PROTECTED_MODE}"
+                )
+            )
+        return ProtectionRules(**(parameters or {}))
+
+    def _persist_protection_rules(self, rules: ProtectionRules) -> None:
+        name = f"{MODE_STRATEGY_PREFIX}{PROTECTED_MODE}"
+        with Session(self._engine) as session:
+            item = session.scalar(select(Strategy).where(Strategy.name == name))
+            if item is None:
+                item = Strategy(name=name, description=TRADING_MODES[PROTECTED_MODE])
+                session.add(item)
+            item.parameters = asdict(rules)
+            session.commit()
+
+    async def set_protection_rules(self, rules: ProtectionRules) -> dict[str, Any]:
+        if self._armed.is_set():
+            raise PaperBotError("Pausa el bot antes de cambiar los números.")
+        await asyncio.to_thread(self._persist_protection_rules, rules)
+        self._last_decision = "Números guardados; el bot continúa pausado."
         return self.status()
 
     def _set_emergency_stop(self, active: bool) -> None:
@@ -1368,6 +1415,8 @@ class PaperTradingBot:
                 )
                 continue
             quantity = int(decision["quantity"])
+            if strategy.protects_profit:
+                stop = self._protection_rules().tighten_stop(entry, stop, quantity)
             client_order_id = self._client_order_id(symbol, side, bar_time)
             if not self._register_order(
                 client_order_id=client_order_id,
@@ -1405,6 +1454,8 @@ class PaperTradingBot:
                 signal_status="submitted",
             )
             self._last_order = result
+            if strategy.protects_profit:
+                self._watched[symbol] = WatchedPosition(datetime.now(timezone.utc))
             self._last_decision = (
                 f"{symbol}: apuesta a que {'sube' if side == 'long' else 'baja'}."
             )
@@ -1422,8 +1473,9 @@ class PaperTradingBot:
         time_to_close: timedelta,
         now: datetime,
     ) -> None:
-        """Cierra lo que Alpaca no puede: cruce del promedio y fin de sesión."""
+        """Cierra lo que Alpaca no puede: fin de sesión, promedio y protección."""
         symbol = position["symbol"]
+        strategy = signal["intraday_strategy"]
         opened_at = signal["data_timestamp"]
         if opened_at.tzinfo is None:
             opened_at = opened_at.replace(tzinfo=timezone.utc)
@@ -1432,10 +1484,13 @@ class PaperTradingBot:
             or opened_at.astimezone(NEW_YORK).date() < now.astimezone(NEW_YORK).date()
         ):
             exit_reason = "session_end"
-        else:
-            strategy = signal["intraday_strategy"]
-            if not strategy.exits_on_day_average:
+        elif strategy.protects_profit:
+            exit_reason = self._protection_exit(position, signal, now)
+            if exit_reason is None:
                 return
+        elif not strategy.exits_on_day_average:
+            return
+        else:
             loaded = self._load_intraday_signal(strategy, symbol, now)
             if (
                 loaded is None
@@ -1487,6 +1542,55 @@ class PaperTradingBot:
             reason=exit_reason,
             timestamp=now.replace(second=0, microsecond=0),
             side="sell" if signal["direction"] == "long" else "buy",
+        )
+
+    def _protection_exit(
+        self, position: dict[str, Any], signal: dict[str, Any], now: datetime
+    ) -> str | None:
+        symbol = position["symbol"]
+        watched = self._watched.get(symbol)
+        if watched is None:
+            watched = self._resume_watch(position, signal, now)
+            self._watched[symbol] = watched
+        result = float(position["unrealized_pl"])
+        watched.best_result = max(watched.best_result, result)
+        if watched.exit_reason is None:
+            watched.exit_reason = self._protection_rules().exit_reason(
+                result=result,
+                best_result=watched.best_result,
+                minutes_open=(now - watched.opened_at).total_seconds() / 60,
+            )
+        return watched.exit_reason
+
+    def _resume_watch(
+        self, position: dict[str, Any], signal: dict[str, Any], now: datetime
+    ) -> WatchedPosition:
+        """Recupera de las velas la mejor ganancia de lo abierto antes de iniciar."""
+        with Session(self._engine) as session:
+            opened_at = session.scalar(
+                select(Order.submitted_at).where(
+                    Order.signal_id == signal["id"],
+                    Order.order_type == INTRADAY_ORDER_TYPE,
+                )
+            )
+        if opened_at.tzinfo is None:
+            opened_at = opened_at.replace(tzinfo=timezone.utc)
+        market_data = self._client.get_historical_bars(
+            position["symbol"], timeframe=TIMEFRAME, days=5
+        )
+        entry = float(position["average_entry_price"])
+        best_gain = max(
+            (
+                float(bar["high"]) - entry
+                if signal["direction"] == "long"
+                else entry - float(bar["low"])
+                for bar in completed_intraday_bars(market_data["bars"], now)
+                if parse_timestamp(bar["timestamp"]) >= opened_at
+            ),
+            default=0.0,
+        )
+        return WatchedPosition(
+            opened_at, best_gain * abs(float(position["quantity"]))
         )
 
     def _active_signal(self, symbol: str, *, include_filled: bool) -> dict[str, Any] | None:
@@ -2396,6 +2500,11 @@ class PaperTradingBot:
             )
             self._last_cycle = now
             return
+        self._watched = {
+            symbol: item
+            for symbol, item in self._watched.items()
+            if symbol in position_symbols
+        }
         mode = self._current_mode()
         if (
             clock["is_open"]
@@ -2472,6 +2581,65 @@ class PaperTradingBot:
                 time_module.sleep(FILL_WAIT_SECONDS)
             self._announce_trades()
 
+    def _run_exclusive_watch(self) -> None:
+        """Vigila las operaciones protegidas y, si una cierra, busca otra entrada."""
+        with self._operation_lock:
+            if not self._armed.is_set():
+                return
+            clock = self._client.get_market_clock()
+            if not clock["is_open"]:
+                return
+            last_order = self._last_order
+            positions = self._client.get_positions()
+            # Si falta alguna, la cerró su stop, su objetivo o la salida anterior.
+            if self._watched.keys() <= {item["symbol"] for item in positions}:
+                broker_orders = self._client.get_recent_orders(days=30)
+                self._reconcile_orders(broker_orders)
+                now = datetime.now(timezone.utc)
+                self._manage_open_positions(
+                    positions=[
+                        item for item in positions if item["symbol"] in self._watched
+                    ],
+                    open_orders=self._client.get_open_orders(),
+                    broker_orders=broker_orders,
+                    market_open=True,
+                    now=now,
+                    time_to_close=parse_timestamp(clock["next_close"]) - now,
+                )
+                if self._last_order is last_order:
+                    return
+                time_module.sleep(FILL_WAIT_SECONDS)
+                last_order = self._last_order
+            self._run_cycle()
+            if self._last_order is not last_order:
+                time_module.sleep(FILL_WAIT_SECONDS)
+            self._announce_trades()
+
+    async def _wait_for_next_cycle(self) -> None:
+        self._wake.clear()
+        next_cycle = time_module.monotonic() + self._seconds_until_next_cycle(
+            datetime.now(timezone.utc)
+        )
+        while self._armed.is_set():
+            remaining = max(next_cycle - time_module.monotonic(), 0.0)
+            watches = bool(self._watched) and remaining > WATCH_INTERVAL_SECONDS
+            try:
+                await asyncio.wait_for(
+                    self._wake.wait(),
+                    timeout=WATCH_INTERVAL_SECONDS if watches else remaining,
+                )
+            except asyncio.TimeoutError:
+                pass
+            if not watches:
+                return
+            try:
+                await asyncio.to_thread(self._run_exclusive_watch)
+            except (AlpacaConnectionError, OperationalError) as exc:
+                # El stop y el objetivo siguen en Alpaca; se reintenta en segundos.
+                logger.warning("Vigilancia pendiente: %s", type(exc).__name__)
+            except Exception as exc:
+                self._handle_cycle_error(exc)
+
     def _handle_cycle_error(self, exc: Exception) -> None:
         """Tolera cortes breves; pausa ante errores repetidos o ambiguos.
 
@@ -2516,17 +2684,7 @@ class PaperTradingBot:
                 self._handle_cycle_error(exc)
                 if not self._armed.is_set():
                     break
-            if self._armed.is_set():
-                self._wake.clear()
-                try:
-                    await asyncio.wait_for(
-                        self._wake.wait(),
-                        timeout=self._seconds_until_next_cycle(
-                            datetime.now(timezone.utc)
-                        ),
-                    )
-                except asyncio.TimeoutError:
-                    pass
+            await self._wait_for_next_cycle()
 
     async def start(self) -> dict[str, Any]:
         if self._task and not self._task.done():
@@ -2574,6 +2732,8 @@ class PaperTradingBot:
         await asyncio.to_thread(self._client.verify_paper_environment)
         self._last_error = None
         self._consecutive_failures = 0
+        # En pausa no se vigiló: la mejor ganancia se recupera de las velas.
+        self._watched = {}
         self._wake.clear()
         self._armed.set()
         self._task = asyncio.create_task(self._run())
@@ -2714,6 +2874,7 @@ class PaperTradingBot:
         return {
             "trading_mode": "paper",
             "mode": self._current_mode(),
+            "protection": asdict(self._protection_rules()),
             "armed": running,
             "status": "running" if running else "paused",
             "emergency_stop": emergency_stop,

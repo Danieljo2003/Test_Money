@@ -20,6 +20,7 @@ from app.core.config import Settings
 from app.database.base import Base
 from app.database.models import Order, RiskEvent, TradingSignal
 from app.main import AggressionLevelRequest
+from app.strategies.profit_protection import ProtectionRules
 
 
 class FakePaperClient:
@@ -1204,7 +1205,7 @@ def test_full_slots_are_not_reported_as_missing_signals(intraday_bot):
 
 
 @pytest.mark.parametrize("reason", ["near_close", "left_from_yesterday"])
-@pytest.mark.parametrize("mode", ["long_short", "candles"])
+@pytest.mark.parametrize("mode", ["long_short", "candles", "protected"])
 def test_intraday_positions_do_not_sleep_open(intraday_bot, mocker, reason, mode):
     bot, _ = intraday_bot
     nasdaq_moves(bot, mocker, "short")
@@ -1264,3 +1265,162 @@ def test_candle_positions_ignore_the_day_average(intraday_bot, mocker):
 
     assert bot._client.submitted_orders == []
     assert bot._client.canceled_brackets == []
+
+
+@pytest.fixture
+def protected_short(intraday_bot, mocker):
+    """Un corto abierto en el modo Protegido, con las órdenes a mercado simuladas."""
+    bot, _ = intraday_bot
+    nasdaq_moves(bot, mocker, "short")
+    mocker.patch("app.brokers.alpaca.paper_trading.time_module.sleep")
+    bot._persist_mode("protected")
+    bot._active_symbols = ("TSLA",)
+    bot._shortable_symbols = frozenset({"TSLA", "AMD"})
+    bot._run_exclusive_cycle()
+    hold_short(bot, mocker)
+
+    def close_position(**order):
+        bot._client.positions = []
+        bot._client.open_orders = []
+        return {"id": "exit-1", "status": "filled", **order}
+
+    submit = mocker.patch.object(
+        bot._client, "submit_market_order", side_effect=close_position
+    )
+
+    def goes(result):
+        bot._client.positions[0]["unrealized_pl"] = result
+        bot._run_exclusive_watch()
+
+    yield bot, goes, submit
+
+
+def exit_reasons(bot):
+    with Session(bot._engine) as session:
+        return [
+            event.reason
+            for event in session.query(RiskEvent).filter_by(event_type="paper_bot_exit")
+        ]
+
+
+def test_protected_entry_risks_the_maximum_loss(protected_short):
+    bot, _, _ = protected_short
+    entry = bot._client.bracket_orders[0]
+    loss = (entry["stop_loss"] - 101.0) * entry["quantity"]
+    assert loss == pytest.approx(100, abs=1)
+
+
+def test_protected_position_is_sold_when_it_gives_back_a_fifth(protected_short):
+    bot, goes, submit = protected_short
+    # Otra acción da señal, pero hasta ahora no había motivo para revisarla.
+    bot._active_symbols = ("AMD", "TSLA")
+    goes(90.0)
+    goes(120.0)
+    goes(97.0)
+    submit.assert_not_called()
+
+    goes(96.0)
+    assert submit.call_args.kwargs["side"] == "buy"
+    assert exit_reasons(bot) == ["profit_protected"]
+    # El cupo libre se usa sin esperar la próxima vela, y no repite la señal vieja.
+    assert [order["symbol"] for order in bot._client.bracket_orders] == ["TSLA", "AMD"]
+
+
+def test_protected_position_looks_for_a_replacement_after_its_stop(protected_short):
+    bot, goes, submit = protected_short
+    bot._active_symbols = ("AMD", "TSLA")
+    goes(-50.0)
+    bot._client.positions = []
+    # Alpaca tarda en cancelar el objetivo: se vuelve a intentar.
+    bot._run_exclusive_watch()
+    assert len(bot._client.bracket_orders) == 1
+
+    bot._client.open_orders = []
+    bot._run_exclusive_watch()
+    submit.assert_not_called()
+    assert [order["symbol"] for order in bot._client.bracket_orders] == ["TSLA", "AMD"]
+
+
+def test_protected_position_leaves_after_losing_for_an_hour(protected_short):
+    bot, goes, submit = protected_short
+    bot._watched["TSLA"].opened_at -= timedelta(minutes=59)
+    goes(-20.0)
+    submit.assert_not_called()
+    bot._watched["TSLA"].opened_at -= timedelta(minutes=2)
+    goes(20.0)
+    submit.assert_not_called()
+    goes(-20.0)
+    assert exit_reasons(bot) == ["losing_too_long"]
+
+
+def test_a_decided_exit_is_finished_even_if_the_price_recovers(protected_short):
+    bot, goes, submit = protected_short
+    goes(100.0)
+    bot._client.bracket_released = False
+    goes(80.0)
+    submit.assert_not_called()
+    bot._client.bracket_released = True
+    goes(130.0)
+    submit.assert_called_once()
+
+
+def test_best_result_is_recovered_from_the_candles_after_a_restart(
+    protected_short, mocker
+):
+    bot, _, submit = protected_short
+    bot._watched = {}
+    now = datetime.now(timezone.utc)
+    mocker.patch(
+        "app.brokers.alpaca.paper_trading.completed_intraday_bars",
+        return_value=[
+            # La primera es anterior a la operación.
+            {"timestamp": (now - timedelta(hours=1)).isoformat(), "low": 90.0},
+            {"timestamp": (now + timedelta(seconds=1)).isoformat(), "low": 100.0},
+        ],
+    )
+    # Llegó a ganar unos $198, así que con $150 ya devolvió más de 20%.
+    bot._client.positions[0]["unrealized_pl"] = 150.0
+    bot._run_exclusive_cycle()
+    submit.assert_called_once()
+
+
+def test_other_modes_are_not_watched_between_candles(intraday_bot, mocker):
+    bot, _ = intraday_bot
+    nasdaq_moves(bot, mocker, "short")
+    bot._persist_mode("candles")
+    bot._active_symbols = ("TSLA",)
+    bot._run_cycle()
+    hold_short(bot, mocker)
+    bot._run_cycle()
+    assert bot._watched == {}
+
+
+def test_protected_positions_are_checked_between_candles(protected_short, mocker):
+    bot, _, _ = protected_short
+    mocker.patch("app.brokers.alpaca.paper_trading.WATCH_INTERVAL_SECONDS", 0.02)
+    mocker.patch.object(bot, "_seconds_until_next_cycle", return_value=0.3)
+    watch = mocker.patch.object(
+        bot,
+        "_run_exclusive_watch",
+        # Un corte breve no detiene la vigilancia ni pausa el bot.
+        side_effect=[AlpacaConnectionError("corte"), *[None] * 50],
+    )
+    asyncio.run(bot._wait_for_next_cycle())
+    assert watch.call_count > 1
+    assert bot._armed.is_set()
+
+
+def test_protection_numbers_persist_and_only_change_while_paused(tmp_path):
+    bot = create_test_bot(tmp_path)
+    assert bot.status()["protection"]["max_loss"] == 100
+    rules = ProtectionRules(max_loss=400, protect_from=300, give_back_percent=70)
+    asyncio.run(bot.set_protection_rules(rules))
+    # Elegir otro modo no borra los números.
+    asyncio.run(bot.set_mode("protected"))
+    asyncio.run(bot.set_mode("trend"))
+    assert bot._protection_rules() == rules
+
+    bot._armed.set()
+    with pytest.raises(PaperBotError):
+        asyncio.run(bot.set_protection_rules(ProtectionRules()))
+    bot.close()

@@ -189,7 +189,7 @@ export default function Home() {
 
       <div className="grid">
         <History trades={trades.data?.trades} />
-        <Rules mode={mode} />
+        <Rules mode={mode} protection={bot.data?.protection} />
       </div>
     </main>
   );

@@ -5,7 +5,13 @@ import { useCallback, useEffect, useState, useSyncExternalStore } from "react";
 const apiBase =
   process.env.NEXT_PUBLIC_API_BASE_URL ?? "http://127.0.0.1:8000";
 
-export type Mode = "trend" | "long_short" | "candles";
+export type Mode = "trend" | "long_short" | "candles" | "protected";
+export type Protection = {
+  max_loss: number;
+  protect_from: number;
+  give_back_percent: number;
+  max_losing_minutes: number;
+};
 export type Account = {
   status: string;
   cash: number;
@@ -60,6 +66,7 @@ export type ActivityEvent = {
 };
 export type BotStatus = {
   mode: Mode;
+  protection: Protection;
   armed: boolean;
   emergency_stop: boolean;
   aggression_level: number;

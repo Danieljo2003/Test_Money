@@ -1,12 +1,15 @@
-import type { Mode } from "@/lib/api";
+import type { Mode, Protection } from "@/lib/api";
 
 const TITLES: Record<Mode, string> = {
   trend: "Tendencia",
   long_short: "Sube o baja",
   candles: "Velas",
+  protected: "Protegido",
 };
 
-const RULES: Record<Mode, { title: string; text: string }[]> = {
+type Rule = { title: string; text: string };
+
+const RULES: Record<Exclude<Mode, "protected">, Rule[]> = {
   trend: [
     {
       title: "Compra",
@@ -55,10 +58,42 @@ const RULES: Record<Mode, { title: string; text: string }[]> = {
   ],
 };
 
+function protectedRules(protection: Protection): Rule[] {
+  return [
+    {
+      title: "Abre",
+      text: "con las mismas señales de Velas: un patrón a favor del promedio del día y del Nasdaq (QQQ).",
+    },
+    {
+      title: "Se retira",
+      text: `si la operación pierde $${protection.max_loss}, o antes si el stop del patrón está más cerca. Ese stop queda guardado en Alpaca.`,
+    },
+    {
+      title: "Cuida la ganancia",
+      text: `desde que llega a $${protection.protect_from}: si después devuelve ${protection.give_back_percent}% de lo mejor que tuvo, cierra. También cierra al llegar al objetivo de Velas.`,
+    },
+    {
+      title: "Por tiempo",
+      text: protection.max_losing_minutes
+        ? `cierra si a los ${protection.max_losing_minutes} minutos sigue perdiendo, y cierra todo antes del fin de la sesión.`
+        : "solo cierra todo antes del fin de la sesión.",
+    },
+    {
+      title: "Busca otra",
+      text: "apenas se cierra una operación: revisa todas las acciones sin esperar la próxima vela.",
+    },
+    {
+      title: "Deja de operar",
+      text: "al llegar a 15 operaciones en el día, o si pierde 3% en el día, 6% en la semana o 35% desde su punto más alto.",
+    },
+  ];
+}
+
 const SIMULATION = [
   { name: "Tendencia", yearly: "14.7%", drawdown: "22.7%", trades: "37" },
   { name: "Sube o baja", yearly: "-1.6%", drawdown: "10.5%", trades: "666" },
   { name: "Velas", yearly: "4.8%", drawdown: "13.7%", trades: "1,617" },
+  { name: "Protegido", yearly: "-23.0%", drawdown: "55%", trades: "3,765" },
   { name: "Comprar SPY y esperar", yearly: "16.9%", drawdown: "18.7%", trades: "1" },
 ];
 
@@ -68,16 +103,20 @@ const WARNINGS: Record<Mode, string> = {
     " Este modo pierde en la simulación: úsalo para ver operaciones más seguido, no para ganar más.",
   candles:
     " Este modo gana poco y depende de los costos: si son 50% mayores que los estimados, casi empata. En 2017-2021 llegó a caer 24.8%.",
+  protected:
+    " Este modo pierde en la simulación. La tabla usa $100, $100, 20% y 60 minutos: abre unas 15 operaciones al día y los costos superan lo que gana. Ninguna de las 320 combinaciones de números probadas superó a Velas en los tres periodos. La más pareja fue $400, $300, 70% y 0 minutos, con 4.6% al año.",
 };
 
-export function Rules({ mode }: { mode: Mode }) {
+export function Rules({ mode, protection }: { mode: Mode; protection?: Protection }) {
+  const rules =
+    mode !== "protected" ? RULES[mode] : protection ? protectedRules(protection) : [];
   return (
     <section className="panel rules">
       <div className="panel-head">
         <h2>Cómo opera el modo {TITLES[mode]}</h2>
       </div>
       <ul>
-        {RULES[mode].map((rule) => (
+        {rules.map((rule) => (
           <li key={rule.title}>
             <strong>{rule.title}</strong> {rule.text}
           </li>

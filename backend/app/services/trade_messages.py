@@ -14,6 +14,8 @@ EXIT_REASONS = {
     "take_profit": "🎯 Llegó al objetivo",
     "manual_close": "👆 Se cerró con el botón del panel",
     "session_end": "🌙 La cerré antes del fin de la sesión",
+    "profit_protected": "🛡️ La cerré porque empezó a devolver la ganancia",
+    "losing_too_long": "⌛ La cerré porque llevaba mucho tiempo perdiendo",
     "day_average_crossed": "↩️ La cerré porque cruzó el promedio del día",
     "strategy_exit": "↩️ La cerré porque se acabó la tendencia",
     "technical_trend_reversal": "↩️ La cerré porque la tendencia se dio vuelta",

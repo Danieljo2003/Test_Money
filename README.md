@@ -57,8 +57,9 @@ Endpoints de solo lectura:
 - `GET /api/crypto/backtest?symbol=BTC%2FUSD&days=730`: walk-forward long-only en velas de 4 horas, tamaños fraccionarios, fees taker y slippage estimados; no envía órdenes ni persiste operaciones.
 - `GET /api/news/SPY?days=7`: noticias de Alpaca con análisis de sentimiento de referencia por palabras clave; no es una predicción ni un modelo de lenguaje.
 - `GET /api/ml/train/SPY?days=3650&horizon=10`: entrena bajo demanda una regresión logística con calibración Platt cronológica y purga de horizonte; devuelve métricas OOS y probabilidad experimental, nunca opera.
-- `GET /api/scan/5min?mode=trend`: niveles de cada acción en velas de 5 minutos para el modo `trend`, `long_short` o `candles`; no envía órdenes.
-- `POST /api/bot/mode`: cambia entre `trend`, `long_short` y `candles` solo mientras el bot está pausado.
+- `GET /api/scan/5min?mode=trend`: niveles de cada acción en velas de 5 minutos para el modo `trend`, `long_short`, `candles` o `protected`; no envía órdenes.
+- `POST /api/bot/mode`: cambia entre `trend`, `long_short`, `candles` y `protected` solo mientras el bot está pausado.
+- `POST /api/bot/protection`: guarda los números del modo `protected` solo mientras el bot está pausado.
 - `GET /api/account/history?period=1M`: valor de la cuenta en el tiempo (`1D`, `1W`, `1M` o `1A`).
 - `GET /api/trades?days=90`: compras y ventas ejecutadas.
 - `GET /api/bot/activity?limit=40`: órdenes y decisiones recientes del bot.
@@ -72,7 +73,7 @@ Endpoints de solo lectura:
 Símbolos iniciales permitidos: `SPY`, `QQQ`, `NVDA`, `AMD`, `MSFT`, `AAPL`, `AMZN`, `META`, `GOOGL`.
 Temporalidades: `5Min`, `15Min`, `1Hour`, `4Hour` y `1Day`. Barras/análisis admiten 1 a 3650 días; noticias, 1 a 30 días.
 
-El bot tiene tres modos en velas de 5 minutos, que se eligen en el panel con el bot en pausa: **Tendencia** (por defecto), **Sube o baja** y **Velas**. El modo se guarda en la tabla `strategies`, así que lo comparten todos los equipos que usan la misma base de datos. Las posiciones abiertas terminan con las reglas con que se abrieron.
+El bot tiene cuatro modos en velas de 5 minutos, que se eligen en el panel con el bot en pausa: **Tendencia** (por defecto), **Sube o baja**, **Velas** y **Protegido**. El modo se guarda en la tabla `strategies`, así que lo comparten todos los equipos que usan la misma base de datos. Las posiciones abiertas terminan con las reglas con que se abrieron.
 
 Tendencia usa `equity_breakout_5min`, en velas de 5 minutos y solo en largo. Compra cuando una vela cierra sobre el máximo de las 1560 velas anteriores (20 sesiones) y el precio está sobre su promedio de 50 días. Vende cuando una vela cierra bajo el mínimo de las 780 anteriores (10 sesiones) o si toca un stop de 3 ATR diarios, que queda en Alpaca como orden GTC en el ciclo siguiente a la compra. Usa 20% de la cuenta en cada acción, hasta 5 a la vez; si hay más rupturas que cupos, elige las más fuertes. Puede mantener una posición varios días o semanas, así que el stop no protege de los saltos de precio entre un día y otro. No usa noticias ni el nivel de riesgo. Tiene límites propios: 3% diario, 6% semanal y 25% de caída máxima. Se apaga con `EQUITY_BREAKOUT_ENABLED=false`.
 
@@ -87,6 +88,16 @@ Velas usa `candle_patterns_5min`. Entre las 10:00 y las 15:00 de Nueva York abre
 Además, la última vela de QQQ debe haber cerrado en la dirección de la apuesta. QQQ representa al Nasdaq: su salto de apertura coincide casi por completo con el movimiento nocturno de los futuros (correlación 0.97 desde agosto de 2024).
 
 Con costos dio 4.6% anual en 2017-2021 (peor caída 24.8%), 13.9% en 2022-2023 y 4.8% en 2024-2026 (13.7%), con unas 1617 operaciones al año y 48% de aciertos. Sin el filtro del Nasdaq daba 2.3%, 5.0% y 3.3%. No es una ventaja demostrada: el modo se eligió entre 480 variantes y el filtro entre unas 130, conociendo los tres periodos. Con costos 50% mayores casi empata (-1.2%, 7.6% y -0.7%). También se probaron stops de 0.1 a 1 ATR, stops que siguen el precio, salidas por tiempo, por patrón contrario y por cruce del promedio, y operar solo al alza o solo a la baja; ninguna ganó más en los tres periodos con una diferencia que importe.
+
+Protegido abre con las señales de Velas y cambia las salidas. Sus cuatro números se editan en el panel con el bot en pausa:
+
+- **Pérdida máxima** (`max_loss`, $100): el stop queda en Alpaca a esa distancia, o en el del patrón si está más cerca. Un salto del precio puede hacer que se pierda algo más.
+- **Ganancia desde la que se protege** (`protect_from`, $100) y **parte que puede devolver** (`give_back_percent`, 20%): si llegó a ganar $100 y baja a $80, cierra.
+- **Minutos perdiendo** (`max_losing_minutes`, 60): si pasado ese tiempo sigue en pérdida, cierra. Con 0 no se usa.
+
+Las salidas por ganancia y por tiempo las decide el bot, que revisa estas posiciones cada 15 segundos: solo funcionan con el backend encendido y el bot operando. En pausa quedan el stop y el objetivo de Alpaca. Cuando una operación protegida se cierra, busca otra entrada con la última vela cerrada sin esperar la siguiente. Los límites diarios son los de Velas. Al cambiar los números, las posiciones abiertas de este modo usan los nuevos, salvo su stop, que ya está en Alpaca.
+
+Con costos perdió 22.8% anual en 2017-2021, 19.9% en 2022-2023 y 23.0% en 2024-2026 (peor caída 55%), con unas 3765 operaciones al año y 38% de aciertos. La simulación recorre cada vela en pasos de 15 segundos y repone cupos en la vela siguiente. Sin costos ganaría entre 1% y 6% al año: la diferencia son los costos de unas 15 operaciones diarias. De 320 combinaciones de los cuatro números, ninguna superó a Velas en los tres periodos. La más pareja ($400, $300, 70% y 0 minutos) dio 0.9%, 6.6% y 4.6%.
 
 En **Posiciones abiertas** puedes cerrar una operación o todas, también con el bot en pausa. El bot cancela primero el stop y el objetivo, espera a que Alpaca lo confirme y cierra a mercado. Las acciones solo se cierran con el mercado abierto. Si el bot sigue encendido, puede abrir otras en la próxima vela.
 

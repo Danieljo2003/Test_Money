@@ -8,6 +8,7 @@ const HINTS: Record<Mode, string> = {
   long_short:
     "Apuesta a que sube al pasar el borde derecho y a que baja al pasar el izquierdo.",
   candles: "Qué patrón formó la última vela de 5 minutos de cada acción.",
+  protected: "Qué patrón formó la última vela de 5 minutos de cada acción.",
 };
 
 function describeImpulse(entry: ScanEntry, held: boolean) {
@@ -22,7 +23,7 @@ function describeImpulse(entry: ScanEntry, held: boolean) {
 }
 
 export function describe(entry: ScanEntry, held: boolean, mode: Mode) {
-  if (mode === "candles") {
+  if (mode === "candles" || mode === "protected") {
     if (held) return "Operación abierta";
     if (entry.direction === "long") return `Señal al alza: ${entry.reason}`;
     if (entry.direction === "short") return `Señal a la baja: ${entry.reason}`;

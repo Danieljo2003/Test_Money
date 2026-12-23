@@ -54,6 +54,7 @@ from app.strategies.equity_breakout import (
     generate_equity_breakout_signal,
     regular_session_bars,
 )
+from app.strategies.profit_protection import ProtectionRules
 from app.strategies.trend_momentum import generate_trend_momentum_signal
 
 app = FastAPI(
@@ -82,10 +83,16 @@ class ResetEmergencyStopRequest(BaseModel):
 class AggressionLevelRequest(BaseModel):
     aggression_level: int = Field(ge=1, le=6)
 
-TradingMode = Literal["trend", "long_short", "candles"]
+TradingMode = Literal["trend", "long_short", "candles", "protected"]
 
 class ModeRequest(BaseModel):
     mode: TradingMode
+
+class ProtectionRequest(BaseModel):
+    max_loss: float = Field(ge=20, le=1000)
+    protect_from: float = Field(ge=20, le=1000)
+    give_back_percent: float = Field(ge=5, le=90)
+    max_losing_minutes: float = Field(ge=0, le=390)
 
 class ClosePositionsRequest(BaseModel):
     confirmation: Literal["CLOSE_POSITIONS"]
@@ -160,6 +167,15 @@ async def set_bot_aggression(request: AggressionLevelRequest) -> dict:
 async def set_bot_mode(request: ModeRequest) -> dict:
     try:
         return await get_paper_bot().set_mode(request.mode)
+    except (AlpacaConnectionError, PaperBotError, ValueError, SQLAlchemyError) as exc:
+        raise bot_http_error(exc) from exc
+
+@app.post("/api/bot/protection")
+async def set_bot_protection(request: ProtectionRequest) -> dict:
+    try:
+        return await get_paper_bot().set_protection_rules(
+            ProtectionRules(**request.model_dump())
+        )
     except (AlpacaConnectionError, PaperBotError, ValueError, SQLAlchemyError) as exc:
         raise bot_http_error(exc) from exc
 

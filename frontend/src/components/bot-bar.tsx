@@ -1,6 +1,7 @@
 "use client";
 
 import { useState } from "react";
+import { ProtectionForm } from "@/components/protection-form";
 import { useQuestion } from "@/components/question";
 import { post, useNow, type BotStatus, type Mode, type Scan } from "@/lib/api";
 import { clockTime, moment, percent } from "@/lib/format";
@@ -9,6 +10,7 @@ const MODES: { value: Mode; label: string }[] = [
   { value: "trend", label: "Tendencia" },
   { value: "long_short", label: "Sube o baja" },
   { value: "candles", label: "Velas" },
+  { value: "protected", label: "Protegido" },
 ];
 
 const RISK_LEVELS = ["0.05%", "0.10%", "0.15%", "0.20%", "0.25%", "1.00%"];
@@ -101,7 +103,13 @@ export function BotBar({
         <div>
           <dt>Última revisión</dt>
           <dd>{status?.last_cycle ? clockTime(status.last_cycle) : "—"}</dd>
-          <dd className="muted">{status?.armed ? "Revisa en cada vela" : "En pausa no compra ni vende"}</dd>
+          <dd className="muted">
+            {!status?.armed
+              ? "En pausa no compra ni vende"
+              : status.mode === "protected"
+                ? "Vigila lo abierto cada 15 segundos"
+                : "Revisa en cada vela"}
+          </dd>
         </div>
       </dl>
       <div className="mode">
@@ -188,6 +196,15 @@ export function BotBar({
           </button>
         )}
       </div>
+      {status?.mode === "protected" && (
+        <ProtectionForm
+          // Al guardar llegan los números nuevos y el formulario empieza de cero.
+          key={JSON.stringify(status.protection)}
+          protection={status.protection}
+          disabled={busy || status.armed}
+          onSave={(protection) => void run("/api/bot/protection", protection)}
+        />
+      )}
       {dialog}
     </section>
   );
