@@ -72,6 +72,7 @@ CANCEL_CONFIRMATION_ATTEMPTS = 5
 # Las órdenes a mercado se ejecutan en 1 o 2 segundos.
 FILL_WAIT_SECONDS = 3
 TRADE_NOTICE_EVENT = "trade_notice"
+NASDAQ_SYMBOL = "QQQ"
 PROTECTIVE_ORDER_PREFIX = "pb-stop-"
 PROTECTIVE_ORDER_TYPES = ("crypto_stop_limit", "equity_stop")
 ENTRY_ORDER_TYPES = ("market_bracket", "crypto_market")
@@ -96,6 +97,8 @@ class IntradayStrategy:
     rationale_prefix: str
     generate_signal: Callable[..., dict[str, Any]]
     exits_on_day_average: bool
+    # Solo abre si la última vela del Nasdaq (QQQ) va en la misma dirección.
+    follows_nasdaq: bool
     risk: RiskConfig
 
 
@@ -115,12 +118,14 @@ INTRADAY_STRATEGIES = {
         rationale_prefix=intraday_impulse.RATIONALE_PREFIX,
         generate_signal=intraday_impulse.generate_intraday_impulse_signal,
         exits_on_day_average=True,
+        follows_nasdaq=False,
         risk=replace(EQUITY_BREAKOUT_RISK, max_trades_per_day=10),
     ),
     CANDLES_MODE: IntradayStrategy(
         rationale_prefix=candle_patterns.RATIONALE_PREFIX,
         generate_signal=candle_patterns.generate_candle_pattern_signal,
         exits_on_day_average=False,
+        follows_nasdaq=True,
         # Es el modo más arriesgado: en la simulación llegó a caer 28%.
         risk=replace(
             EQUITY_BREAKOUT_RISK, max_trades_per_day=15, max_drawdown=0.35
@@ -234,9 +239,11 @@ class PaperTradingBot:
                     if last_notice
                     else self._created_at
                 )
+            history = interpret_fills(self._client.get_filled_orders(days=90))
+            opened_at = {fill.order["symbol"]: fill.opened_at for fill in history}
             fills = [
                 fill
-                for fill in interpret_fills(self._client.get_filled_orders(days=90))
+                for fill in history
                 if parse_timestamp(fill.order["filled_at"]) > since
             ]
             if not fills:
@@ -249,7 +256,11 @@ class PaperTradingBot:
             account = self._client.get_account_snapshot()
             blocks.append(
                 account_block(
-                    account.equity, account.last_equity, self._client.get_positions()
+                    account.equity,
+                    account.last_equity,
+                    self._client.get_positions(),
+                    opened_at=opened_at,
+                    now=now,
                 )
             )
             # Se guarda antes de enviar: es peor repetir avisos que perder uno.
@@ -1241,6 +1252,28 @@ class PaperTradingBot:
             parse_timestamp(bars[-1]["timestamp"]),
         )
 
+    def _confirmed_by_nasdaq(
+        self,
+        candidates: list[tuple[float, str, dict[str, Any], datetime]],
+        now: datetime,
+    ) -> list[tuple[float, str, dict[str, Any], datetime]]:
+        market_data = self._client.get_historical_bars(
+            NASDAQ_SYMBOL, timeframe=TIMEFRAME, days=5
+        )
+        bars = completed_intraday_bars(market_data["bars"], now)
+        direction = candle_patterns.last_candle_direction(bars)
+        confirmed = [
+            item
+            for item in candidates
+            if item[2]["direction"] == direction
+            and item[3] == parse_timestamp(bars[-1]["timestamp"])
+        ]
+        if not confirmed:
+            self._last_decision = (
+                "Hay patrones de velas, pero el Nasdaq no los acompaña; no abre."
+            )
+        return confirmed
+
     def _process_intraday_entries(
         self,
         strategy: IntradayStrategy,
@@ -1275,6 +1308,8 @@ class PaperTradingBot:
             bar_age = (now - (bar_time + timedelta(minutes=5))).total_seconds()
             if bar_age <= MAX_BAR_AGE_SECONDS:
                 candidates.append((-signal["strength"], symbol, signal, bar_time))
+        if candidates and strategy.follows_nasdaq:
+            candidates = self._confirmed_by_nasdaq(candidates, now)
 
         risk_manager = RiskManager(strategy.risk)
         exposure = sum(abs(float(item["market_value"])) for item in positions)

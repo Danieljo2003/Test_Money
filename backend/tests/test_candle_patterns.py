@@ -2,9 +2,11 @@ from datetime import datetime, timedelta
 
 import pytest
 
+import app.main as main
 from app.strategies.candle_patterns import (
     detect_patterns,
     generate_candle_pattern_signal,
+    last_candle_direction,
 )
 from app.strategies.equity_breakout import NEW_YORK
 
@@ -109,3 +111,28 @@ def test_patterns_near_the_close_do_not_open():
     signal = generate_candle_pattern_signal(late, DAILY)
     assert signal["direction"] == "none"
     assert "horario" in signal["reason"]
+
+
+@pytest.mark.parametrize(
+    ("closes", "expected"),
+    [((100, 101), "long"), ((101, 100), "short"), ((100, 100), "none"), ((100,), "none")],
+)
+def test_last_candle_direction(closes, expected):
+    assert last_candle_direction([{"close": close} for close in closes]) == expected
+
+
+def test_scan_shows_patterns_against_the_nasdaq_as_waiting(mocker):
+    client = mocker.Mock()
+    client.get_historical_bars.return_value = {"bars": []}
+    mocker.patch(
+        "app.main.completed_intraday_bars",
+        return_value=[{"close": 100.0}, {"close": 101.0}],
+    )
+    symbols = [
+        {"direction": "long", "reason": "Martillo."},
+        {"direction": "short", "reason": "Estrella fugaz."},
+    ]
+    main._require_nasdaq(client, symbols, OPENING)
+
+    assert [item["direction"] for item in symbols] == ["long", "none"]
+    assert symbols[1]["reason"] == "Estrella fugaz. El Nasdaq no acompaña; no abre."

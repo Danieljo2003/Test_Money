@@ -42,7 +42,7 @@ const RULES: Record<Mode, { title: string; text: string }[]> = {
     },
     {
       title: "Abre",
-      text: "al alza si el patrón es alcista y el precio está sobre el promedio del día, y a la baja en el caso contrario.",
+      text: "al alza si el patrón es alcista y el precio está sobre el promedio del día, y a la baja en el caso contrario. Además, la última vela del Nasdaq (QQQ) debe ir en la misma dirección.",
     },
     {
       title: "Cierra",
@@ -58,7 +58,7 @@ const RULES: Record<Mode, { title: string; text: string }[]> = {
 const SIMULATION = [
   { name: "Tendencia", yearly: "14.7%", drawdown: "22.7%", trades: "37" },
   { name: "Sube o baja", yearly: "-1.6%", drawdown: "10.5%", trades: "666" },
-  { name: "Velas", yearly: "3.3%", drawdown: "14.2%", trades: "1,633" },
+  { name: "Velas", yearly: "4.8%", drawdown: "13.7%", trades: "1,617" },
   { name: "Comprar SPY y esperar", yearly: "16.9%", drawdown: "18.7%", trades: "1" },
 ];
 
@@ -67,7 +67,7 @@ const WARNINGS: Record<Mode, string> = {
   long_short:
     " Este modo pierde en la simulación: úsalo para ver operaciones más seguido, no para ganar más.",
   candles:
-    " Este modo casi empata: si los costos reales son 50% mayores que los estimados, pierde. En 2017-2021 llegó a caer 27.6%.",
+    " Este modo gana poco y depende de los costos: si son 50% mayores que los estimados, casi empata. En 2017-2021 llegó a caer 24.8%.",
 };
 
 export function Rules({ mode }: { mode: Mode }) {

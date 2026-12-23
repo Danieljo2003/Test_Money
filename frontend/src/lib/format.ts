@@ -41,3 +41,12 @@ export function tradeLabel(trade: Trade) {
   if (trade.direction === "short") return trade.opens ? "Abre corto" : "Cierra corto";
   return trade.opens ? "Compra" : "Venta";
 }
+
+/** Tiempo transcurrido entre dos momentos en segundos: "2 h 29 min". */
+export function duration(start: number, end: number) {
+  const total = Math.max(Math.floor((end - start) / 60), 0);
+  const days = Math.floor(total / 1440);
+  const hours = Math.floor(total / 60) % 24;
+  if (days) return `${days} d ${hours} h`;
+  return hours ? `${hours} h ${total % 60} min` : `${total} min`;
+}

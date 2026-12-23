@@ -914,6 +914,28 @@ def intraday_bot(tmp_path, mocker):
     bot.close()
 
 
+def nasdaq_moves(bot, mocker, direction, minutes_late=0):
+    """La última vela de QQQ es la misma que la de las señales de prueba."""
+    bar_time = datetime.now(timezone.utc) - timedelta(minutes=5)
+    mocker.patch.object(
+        bot,
+        "_load_intraday_signal",
+        side_effect=lambda strategy, symbol, moment: (
+            IMPULSE["long" if symbol == "AAPL" else "short"],
+            bar_time,
+        ),
+    )
+    close = {"long": 101.0, "short": 99.0, "none": 100.0}[direction]
+    latest = bar_time - timedelta(minutes=minutes_late)
+    mocker.patch(
+        "app.brokers.alpaca.paper_trading.completed_intraday_bars",
+        return_value=[
+            {"timestamp": (latest - timedelta(minutes=5)).isoformat(), "close": 100.0},
+            {"timestamp": latest.isoformat(), "close": close},
+        ],
+    )
+
+
 def hold_short(bot, mocker):
     entry = bot._client.bracket_orders[-1]
     index = len(bot._client.bracket_orders)
@@ -1185,6 +1207,7 @@ def test_full_slots_are_not_reported_as_missing_signals(intraday_bot):
 @pytest.mark.parametrize("mode", ["long_short", "candles"])
 def test_intraday_positions_do_not_sleep_open(intraday_bot, mocker, reason, mode):
     bot, _ = intraday_bot
+    nasdaq_moves(bot, mocker, "short")
     bot._persist_mode(mode)
     bot._active_symbols = ("TSLA",)
     bot._run_cycle()
@@ -1203,8 +1226,30 @@ def test_intraday_positions_do_not_sleep_open(intraday_bot, mocker, reason, mode
     assert bot._client.submitted_orders[0]["side"] == "buy"
 
 
+@pytest.mark.parametrize("direction", ["long", "short", "none"])
+def test_candles_only_open_with_the_nasdaq(intraday_bot, mocker, direction):
+    bot, _ = intraday_bot
+    bot._persist_mode("candles")
+    nasdaq_moves(bot, mocker, direction)
+    bot._run_cycle()
+
+    opened = [order["side"] for order in bot._client.bracket_orders]
+    assert opened == ([] if direction == "none" else [direction])
+    if direction == "none":
+        assert "Nasdaq" in bot.status()["last_decision"]
+
+
+def test_candles_do_not_open_with_an_older_nasdaq_candle(intraday_bot, mocker):
+    bot, _ = intraday_bot
+    bot._persist_mode("candles")
+    nasdaq_moves(bot, mocker, "long", minutes_late=5)
+    bot._run_cycle()
+    assert bot._client.bracket_orders == []
+
+
 def test_candle_positions_ignore_the_day_average(intraday_bot, mocker):
     bot, signals = intraday_bot
+    nasdaq_moves(bot, mocker, "short")
     bot._persist_mode("candles")
     bot._active_symbols = ("TSLA",)
     bot._run_cycle()

@@ -48,6 +48,7 @@ export type Trade = {
   opens: boolean;
   direction: "long" | "short";
   result: number | null;
+  opened_at: string | null;
 };
 export type ActivityEvent = {
   id: string;

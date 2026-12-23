@@ -126,6 +126,14 @@ def detect_patterns(bars: Sequence[dict[str, Any]]) -> tuple[list[str], list[str
     )
 
 
+def last_candle_direction(bars: Sequence[dict[str, Any]]) -> str:
+    """Hacia dónde cerró la última vela respecto a la anterior."""
+    if len(bars) < 2:
+        return "none"
+    change = float(bars[-1]["close"]) - float(bars[-2]["close"])
+    return "long" if change > 0 else "short" if change < 0 else "none"
+
+
 def generate_candle_pattern_signal(
     intraday_bars: Sequence[dict[str, Any]],
     daily_bars: Sequence[dict[str, Any]],

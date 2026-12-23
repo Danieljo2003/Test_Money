@@ -99,7 +99,20 @@ def test_closing_message_says_if_it_won_and_why(
     )
 
     assert text.startswith(title)
+    assert "⏱️ Estuvo abierta 1 min" in text
     assert reason in text.splitlines()[-1]
+
+
+def test_a_reopened_position_counts_time_from_its_last_entry():
+    fills = interpret_fills(
+        [
+            order(0, "QQQ", "buy", 29, 671.84, "l"),
+            order(10, "QQQ", "sell", 29, 674.90, "x"),
+            order(40, "QQQ", "buy", 5, 675.0, "l"),
+        ]
+    )
+    assert fills[1].opened_at == START.isoformat()
+    assert fills[2].opened_at == (START + timedelta(minutes=40)).isoformat()
 
 
 def test_late_message_says_when_it_happened():
@@ -116,6 +129,8 @@ def test_account_block_shows_the_day_and_each_open_trade():
             {"symbol": "AMD", "side": "short", "unrealized_pl": -135.54},
             {"symbol": "SPY", "side": "long", "unrealized_pl": 86.32},
         ],
+        opened_at={"AMD": START.isoformat()},
+        now=START + timedelta(hours=2, minutes=29),
     )
 
     assert text.splitlines() == [
@@ -123,6 +138,7 @@ def test_account_block_shows_the_day_and_each_open_trade():
         "📊 Hoy vamos perdiendo $148.59",
         "📂 Operaciones abiertas: 2",
         "📈 SPY va en +$86.32",
-        "📉 AMD va en -$135.54",
+        "📉 AMD va en -$135.54, lleva 2 h 29 min",
     ]
-    assert "No quedan operaciones" in account_block(100.0, 100.0, [])
+    empty = account_block(100.0, 100.0, [], opened_at={}, now=START)
+    assert "No quedan operaciones" in empty

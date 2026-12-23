@@ -176,6 +176,7 @@ export default function Home() {
           scan={scanBySymbol}
           armed={bot.data?.armed ?? false}
           marketOpen={scan.data?.market.is_open ?? true}
+          trades={trades.data?.trades}
           onSelect={setChosenSymbol}
           onChange={() => {
             positions.refresh();

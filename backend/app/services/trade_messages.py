@@ -32,6 +32,7 @@ class Fill:
     direction: str
     entry_price: float | None = None
     result: float | None = None
+    opened_at: str | None = None
 
 
 def _opens(order: dict[str, Any], held: float) -> bool:
@@ -46,21 +47,31 @@ def _opens(order: dict[str, Any], held: float) -> bool:
 
 def interpret_fills(orders: list[dict[str, Any]]) -> list[Fill]:
     """Distingue aperturas de cierres y calcula cada resultado, en orden."""
-    held: dict[str, tuple[float, float]] = {}
+    held: dict[str, tuple[float, float, str]] = {}
     fills = []
     for order in sorted(orders, key=lambda item: parse_timestamp(item["filled_at"])):
-        quantity, average = held.get(order["symbol"], (0.0, 0.0))
+        quantity, average, opened_at = held.get(
+            order["symbol"], (0.0, 0.0, order["filled_at"])
+        )
         price = order["price"]
         signed = order["quantity"] if order["side"] == "buy" else -order["quantity"]
         if _opens(order, quantity):
-            if quantity * signed < 0:
-                quantity = 0.0
+            if quantity * signed <= 0:
+                quantity, opened_at = 0.0, order["filled_at"]
             total = quantity + signed
             held[order["symbol"]] = (
                 total,
                 (average * quantity + price * signed) / total,
+                opened_at,
             )
-            fills.append(Fill(order, True, "long" if signed > 0 else "short"))
+            fills.append(
+                Fill(
+                    order,
+                    True,
+                    "long" if signed > 0 else "short",
+                    opened_at=opened_at,
+                )
+            )
             continue
         direction = "long" if order["side"] == "sell" else "short"
         # Si la apertura es más antigua que los datos, no se inventa el resultado.
@@ -68,9 +79,21 @@ def interpret_fills(orders: list[dict[str, Any]]) -> list[Fill]:
             held.pop(order["symbol"], None)
             fills.append(Fill(order, False, direction))
             continue
-        held[order["symbol"]] = (quantity + signed, average)
+        remaining = quantity + signed
+        held[order["symbol"]] = (
+            0.0 if abs(remaining) < 1e-6 else remaining,
+            average,
+            opened_at,
+        )
         fills.append(
-            Fill(order, False, direction, average, (average - price) * signed)
+            Fill(
+                order,
+                False,
+                direction,
+                average,
+                (average - price) * signed,
+                opened_at,
+            )
         )
     return fills
 
@@ -81,6 +104,14 @@ def _money(value: float) -> str:
 
 def _signed(value: float) -> str:
     return f"{'-' if round(value, 2) < 0 else '+'}{_money(value)}"
+
+
+def _duration(start: str, end: datetime) -> str:
+    minutes = max(int((end - parse_timestamp(start)).total_seconds() // 60), 0)
+    days, hours, minutes = minutes // 1440, minutes // 60 % 24, minutes % 60
+    if days:
+        return f"{days} d {hours} h"
+    return f"{hours} h {minutes} min" if hours else f"{minutes} min"
 
 
 def _units(symbol: str, quantity: float) -> str:
@@ -135,6 +166,8 @@ def _closing(fill: Fill, reason: str) -> list[str]:
         title,
         f"{'📈 Aposté a que subía' if fill.direction == 'long' else '📉 Aposté a que bajaba'}: "
         f"{units}, entré a {_money(fill.entry_price)} y salí a {_money(price)}",
+        "⏱️ Estuvo abierta "
+        + _duration(fill.opened_at, parse_timestamp(fill.order["filled_at"])),
         reason,
     ]
 
@@ -160,7 +193,12 @@ def trade_block(
 
 
 def account_block(
-    equity: float, last_equity: float, positions: list[dict[str, Any]]
+    equity: float,
+    last_equity: float,
+    positions: list[dict[str, Any]],
+    *,
+    opened_at: dict[str, str | None],
+    now: datetime,
 ) -> str:
     today = equity - last_equity
     lines = [f"💰 En la cuenta hay {_money(equity)}"]
@@ -174,9 +212,11 @@ def account_block(
         lines.append("📂 No quedan operaciones abiertas")
         return "\n".join(lines)
     lines.append(f"📂 Operaciones abiertas: {len(positions)}")
-    lines.extend(
-        f"{'📉' if str(item['side']).lower() == 'short' else '📈'} {item['symbol']} "
-        f"va en {_signed(item['unrealized_pl'])}"
-        for item in sorted(positions, key=lambda item: -item["unrealized_pl"])
-    )
+    for item in sorted(positions, key=lambda item: -item["unrealized_pl"]):
+        start = opened_at.get(item["symbol"])
+        lines.append(
+            f"{'📉' if str(item['side']).lower() == 'short' else '📈'} {item['symbol']} "
+            f"va en {_signed(item['unrealized_pl'])}"
+            + (f", lleva {_duration(start, now)}" if start else "")
+        )
     return "\n".join(lines)

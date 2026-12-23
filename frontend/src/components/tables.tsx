@@ -4,6 +4,7 @@ import { useState } from "react";
 import { useQuestion } from "@/components/question";
 import {
   post,
+  useNow,
   usePolling,
   type ActivityEvent,
   type Mode,
@@ -12,6 +13,7 @@ import {
   type Trade,
 } from "@/lib/api";
 import {
+  duration,
   moment,
   money,
   signedMoney,
@@ -27,6 +29,7 @@ export function Positions({
   scan,
   armed,
   marketOpen,
+  trades,
   onSelect,
   onChange,
 }: {
@@ -36,9 +39,11 @@ export function Positions({
   scan: Map<string, ScanEntry>;
   armed: boolean;
   marketOpen: boolean;
+  trades: Trade[] | undefined;
   onSelect: (symbol: string) => void;
   onChange: () => void;
 }) {
+  const now = useNow();
   const { ask, dialog } = useQuestion();
   const [closing, setClosing] = useState<string[]>([]);
   const [failure, setFailure] = useState("");
@@ -116,6 +121,7 @@ export function Positions({
                 <th>Acción</th>
                 <th className="right">Valor</th>
                 <th className="right">Ganancia</th>
+                <th className="right">Abierta</th>
                 <th className="right">Entrada</th>
                 {mode === "trend" && <th className="right">Vende bajo</th>}
                 <th className="right">Stop</th>
@@ -126,6 +132,10 @@ export function Positions({
               {positions.map((position) => {
                 const exitLevel = scan.get(position.symbol)?.exit_level;
                 const stop = stops.get(position.symbol);
+                // Las operaciones llegan de la más nueva a la más antigua.
+                const openedAt = trades?.find(
+                  (trade) => trade.symbol === position.symbol,
+                )?.opened_at;
                 return (
                   <tr key={position.symbol}>
                     <td>
@@ -149,6 +159,9 @@ export function Positions({
                     <td className={`right ${tone(position.unrealized_pl)}`}>
                       {signedMoney(position.unrealized_pl)}
                       <small>{signedPercent(position.unrealized_pl_percent / 100)}</small>
+                    </td>
+                    <td className="right">
+                      {openedAt && now ? duration(Date.parse(openedAt) / 1000, now) : "—"}
                     </td>
                     <td className="right">{money(position.average_entry_price)}</td>
                     {mode === "trend" && (

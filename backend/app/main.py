@@ -31,6 +31,7 @@ from app.brokers.alpaca.client import (
 )
 from app.brokers.alpaca.paper_trading import (
     INTRADAY_STRATEGIES,
+    NASDAQ_SYMBOL,
     PaperBotError,
     PaperTradingBot,
 )
@@ -38,6 +39,7 @@ from app.core.config import Settings
 from app.database.repository import save_backtest, save_news_articles
 from app.news.sentiment import analyze_news_article, deduplicate_articles
 from app.ml.predictor import train_calibrated_walk_forward_model
+from app.strategies.candle_patterns import last_candle_direction
 from app.strategies.crypto_trend import (
     CRYPTO_HISTORY_DAYS,
     CRYPTO_TIMEFRAME,
@@ -207,6 +209,7 @@ def get_trades(days: int = Query(default=30, ge=1, le=90)) -> dict:
                     "opens": fill.opens,
                     "direction": fill.direction,
                     "result": fill.result,
+                    "opened_at": fill.opened_at,
                 }
                 for fill in reversed(fills)
             ]
@@ -247,6 +250,19 @@ def _scan_symbol(
         )(bars, daily["bars"]),
     }
 
+def _require_nasdaq(
+    client: AlpacaPaperClient, symbols: list[dict], now: datetime
+) -> None:
+    """Muestra como en espera los patrones que el bot no abriría."""
+    if all(item["direction"] == "none" for item in symbols):
+        return
+    market_data = client.get_historical_bars(NASDAQ_SYMBOL, TIMEFRAME, INTRADAY_HISTORY_DAYS)
+    direction = last_candle_direction(completed_intraday_bars(market_data["bars"], now))
+    for item in symbols:
+        if item["direction"] not in ("none", direction):
+            item["direction"] = "none"
+            item["reason"] += " El Nasdaq no acompaña; no abre."
+
 @app.get("/api/scan/5min")
 def scan_five_minute_market(
     mode: TradingMode = Query(default="trend"),
@@ -269,6 +285,8 @@ def scan_five_minute_market(
                             sorted(INITIAL_SYMBOLS),
                         )
                     )
+                if mode in INTRADAY_STRATEGIES and INTRADAY_STRATEGIES[mode].follows_nasdaq:
+                    _require_nasdaq(client, symbols, now)
                 _scan_cache = {
                     "at": now,
                     "mode": mode,
