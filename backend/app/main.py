@@ -1,10 +1,15 @@
+import secrets
 from datetime import datetime, timedelta, timezone
 from typing import Literal
-
 from fastapi import FastAPI, HTTPException, Query
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
 from sqlalchemy.exc import SQLAlchemyError
+from fastapi import Depends, Security
+from fastapi.security import APIKeyHeader
+from pydantic import EmailStr, model_validator
+
+from app.services.notification_service import notification_service
 
 from app.backtesting.engine import (
     BacktestConfig,
@@ -27,7 +32,6 @@ from app.news.sentiment import analyze_news_article, deduplicate_articles
 from app.ml.predictor import train_calibrated_walk_forward_model
 from app.strategies.trend_momentum import generate_trend_momentum_signal
 
-
 app = FastAPI(
     title="AI Trading Bot",
     description="Plataforma de trading algorítmico exclusivamente Paper Trading",
@@ -41,18 +45,14 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
-
 class StartBotRequest(BaseModel):
     confirmation: Literal["START_PAPER"]
-
 
 class ResetEmergencyStopRequest(BaseModel):
     confirmation: Literal["RESET_EMERGENCY_STOP"]
 
-
 class AggressionLevelRequest(BaseModel):
     aggression_level: int = Field(ge=1, le=6)
-
 
 def get_paper_bot() -> PaperTradingBot:
     global _paper_bot
@@ -71,11 +71,9 @@ def bot_http_error(exc: Exception) -> HTTPException:
         )
     return HTTPException(status_code=503, detail=str(exc))
 
-
 @app.get("/health")
 def health() -> dict[str, str]:
     return {"status": "ok", "trading_mode": "paper"}
-
 
 @app.get("/api/bot/status")
 def get_bot_status() -> dict:
@@ -84,14 +82,12 @@ def get_bot_status() -> dict:
     except (AlpacaConnectionError, PaperBotError, ValueError, SQLAlchemyError) as exc:
         raise bot_http_error(exc) from exc
 
-
 @app.post("/api/bot/start")
 async def start_bot(request: StartBotRequest) -> dict:
     try:
         return await get_paper_bot().start()
     except (AlpacaConnectionError, PaperBotError, ValueError, SQLAlchemyError) as exc:
         raise bot_http_error(exc) from exc
-
 
 @app.post("/api/bot/pause")
 async def pause_bot() -> dict:
@@ -100,7 +96,6 @@ async def pause_bot() -> dict:
     except (AlpacaConnectionError, PaperBotError, ValueError, SQLAlchemyError) as exc:
         raise bot_http_error(exc) from exc
 
-
 @app.post("/api/bot/emergency-stop")
 async def emergency_stop_bot() -> dict:
     try:
@@ -108,14 +103,12 @@ async def emergency_stop_bot() -> dict:
     except (AlpacaConnectionError, PaperBotError, ValueError, SQLAlchemyError) as exc:
         raise bot_http_error(exc) from exc
 
-
 @app.post("/api/bot/reset-emergency-stop")
 async def reset_emergency_stop(request: ResetEmergencyStopRequest) -> dict:
     try:
         return await get_paper_bot().reset_emergency_stop()
     except (AlpacaConnectionError, PaperBotError, ValueError, SQLAlchemyError) as exc:
         raise bot_http_error(exc) from exc
-
 
 @app.post("/api/bot/aggression")
 async def set_bot_aggression(request: AggressionLevelRequest) -> dict:
@@ -126,7 +119,6 @@ async def set_bot_aggression(request: AggressionLevelRequest) -> dict:
     except (AlpacaConnectionError, PaperBotError, ValueError, SQLAlchemyError) as exc:
         raise bot_http_error(exc) from exc
 
-
 @app.get("/api/account")
 def get_account() -> dict:
     try:
@@ -136,7 +128,6 @@ def get_account() -> dict:
     except (AlpacaConnectionError, ValueError) as exc:
         raise HTTPException(status_code=503, detail=str(exc)) from exc
 
-
 @app.get("/api/assets")
 def get_assets() -> dict:
     try:
@@ -145,7 +136,6 @@ def get_assets() -> dict:
         return {"assets": client.get_initial_assets(), "trading_mode": "paper"}
     except (AlpacaConnectionError, ValueError) as exc:
         raise HTTPException(status_code=503, detail=str(exc)) from exc
-
 
 @app.get("/api/crypto/assets")
 def get_crypto_assets() -> dict:
@@ -159,7 +149,6 @@ def get_crypto_assets() -> dict:
         }
     except (AlpacaConnectionError, ValueError) as exc:
         raise HTTPException(status_code=503, detail=str(exc)) from exc
-
 
 @app.get("/api/crypto/scan")
 def scan_crypto_market() -> dict:
@@ -254,7 +243,6 @@ def scan_crypto_market() -> dict:
     except AlpacaConnectionError as exc:
         raise HTTPException(status_code=503, detail=str(exc)) from exc
 
-
 @app.get("/api/crypto/backtest")
 def run_crypto_backtest(
     symbol: str = Query(...),
@@ -325,7 +313,6 @@ def run_crypto_backtest(
     except AlpacaConnectionError as exc:
         raise HTTPException(status_code=503, detail=str(exc)) from exc
 
-
 @app.get("/api/positions")
 def get_positions() -> dict:
     try:
@@ -334,7 +321,6 @@ def get_positions() -> dict:
         return {"positions": client.get_positions(), "trading_mode": "paper"}
     except (AlpacaConnectionError, ValueError) as exc:
         raise HTTPException(status_code=503, detail=str(exc)) from exc
-
 
 @app.get("/api/market-data/{symbol}/bars")
 def get_market_bars(
@@ -350,7 +336,6 @@ def get_market_bars(
         raise HTTPException(status_code=422, detail=str(exc)) from exc
     except AlpacaConnectionError as exc:
         raise HTTPException(status_code=503, detail=str(exc)) from exc
-
 
 @app.get("/api/market-data/{symbol}/analysis")
 def get_market_analysis(
@@ -373,7 +358,6 @@ def get_market_analysis(
     except AlpacaConnectionError as exc:
         raise HTTPException(status_code=503, detail=str(exc)) from exc
 
-
 @app.get("/api/strategies/trend-momentum/{symbol}")
 def get_trend_momentum_signal(
     symbol: str,
@@ -395,7 +379,6 @@ def get_trend_momentum_signal(
         raise HTTPException(status_code=422, detail=str(exc)) from exc
     except AlpacaConnectionError as exc:
         raise HTTPException(status_code=503, detail=str(exc)) from exc
-
 
 @app.get("/api/backtests/trend-momentum/{symbol}")
 def run_backtest(
@@ -468,7 +451,6 @@ def run_backtest(
     except AlpacaConnectionError as exc:
         raise HTTPException(status_code=503, detail=str(exc)) from exc
 
-
 @app.get("/api/news/{symbol}")
 def get_symbol_news(
     symbol: str,
@@ -509,7 +491,6 @@ def get_symbol_news(
     except AlpacaConnectionError as exc:
         raise HTTPException(status_code=503, detail=str(exc)) from exc
 
-
 @app.get("/api/ml/train/{symbol}")
 def train_symbol_model(
     symbol: str,
@@ -542,3 +523,63 @@ def train_symbol_model(
     except AlpacaConnectionError as exc:
         raise HTTPException(status_code=503, detail=str(exc)) from exc
 
+class NotificationSettings(Settings):
+    notifications_api_key: str = Field(
+        default="",
+        validation_alias="NOTIFICATIONS_API_KEY",
+    )
+
+api_key_header = APIKeyHeader(name="X-API-Key", auto_error=False)
+
+def require_api_key(api_key: str | None = Security(api_key_header)) -> None:
+    expected = NotificationSettings().notifications_api_key
+    if not expected:
+        raise HTTPException(503, "NOTIFICATIONS_API_KEY no está configurada")
+    if not api_key or not secrets.compare_digest(api_key.encode(), expected.encode()):
+        raise HTTPException(401, "API key inválida")
+
+class TelegramRequest(BaseModel):
+    message: str = Field(min_length=1, max_length=4096)
+
+class EmailRequest(BaseModel):
+    subject: str = Field(min_length=1, max_length=200)
+    recipients: list[EmailStr] = Field(min_length=1, max_length=20)
+    body: str = Field(min_length=1)
+    cc: list[EmailStr] = Field(default_factory=list, max_length=20)
+    bcc: list[EmailStr] = Field(default_factory=list, max_length=20)
+    html_body: str | None = None
+    reply_to: EmailStr | None = None
+
+class AlertRequest(BaseModel):
+    title: str = Field(min_length=1, max_length=200)
+    message: str = Field(min_length=1, max_length=3500)
+    channel: Literal["telegram", "email", "all"] = "telegram"
+    recipients: list[EmailStr] = Field(default_factory=list, max_length=20)
+
+    @model_validator(mode="after")
+    def check_recipients(self):
+        if self.channel != "telegram" and not self.recipients:
+            raise ValueError("recipients es obligatorio para email o all")
+        return self
+
+def notification_response(results: dict[str, bool]) -> dict:
+    if not any(results.values()):
+        raise HTTPException(502, {"message": "No se pudo enviar", "results": results})
+    return {"success": all(results.values()), "results": results}
+
+#@app.post("/api/notifications/telegram", dependencies=[Depends(require_api_key)])
+@app.post("/api/notifications/telegram")
+def send_telegram_notification(data: TelegramRequest) -> dict:
+    sent = notification_service.send_telegram(message=data.message)
+    return notification_response({"telegram": sent})
+
+# @app.post("/api/notifications/email", dependencies=[Depends(require_api_key)])
+@app.post("/api/notifications/email")
+def send_email_notification(data: EmailRequest) -> dict:
+    sent = notification_service.send_email(**data.model_dump())
+    return notification_response({"email": sent})
+
+#@app.post("/api/notifications/alert", dependencies=[Depends(require_api_key)])
+@app.post("/api/notifications/alert")
+def send_alert_notification(data: AlertRequest) -> dict:
+    return notification_response(notification_service.send_alert(**data.model_dump()))

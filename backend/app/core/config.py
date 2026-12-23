@@ -1,17 +1,16 @@
 from pathlib import Path
-
 from pydantic import Field, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
-
 PAPER_API_BASE_URL = "https://paper-api.alpaca.markets"
+
 PAPER_API_URLS = {
     PAPER_API_BASE_URL,
     f"{PAPER_API_BASE_URL}/v2",
 }
 
-
 class Settings(BaseSettings):
+
     model_config = SettingsConfigDict(
         env_file=[
             Path(__file__).resolve().parents[2] / ".env",
@@ -21,34 +20,97 @@ class Settings(BaseSettings):
         extra="ignore",
     )
 
-    alpaca_api_key: str = Field(default="", validation_alias="ALPACA_API_KEY")
-    alpaca_secret_key: str = Field(default="", validation_alias="ALPACA_SECRET_KEY")
+    # ALPACA
+    alpaca_api_key: str = Field(
+        default="",
+        validation_alias="ALPACA_API_KEY",
+    )
+
+    alpaca_secret_key: str = Field(
+        default="",
+        validation_alias="ALPACA_SECRET_KEY",
+    )
+
     apca_api_base_url: str = Field(
         default=PAPER_API_BASE_URL,
         validation_alias="APCA_API_BASE_URL",
     )
-    trading_mode: str = Field(default="paper", validation_alias="TRADING_MODE")
-    database_url: str = Field(default="", validation_alias="DATABASE_URL")
-    database_url_unpooled: str = Field(default="", validation_alias="DATABASE_URL_UNPOOLED")
 
+    trading_mode: str = Field(
+        default="paper",
+        validation_alias="TRADING_MODE",
+    )
+
+    # DATABASE
+    database_url: str = Field(
+        default="",
+        validation_alias="DATABASE_URL",
+    )
+
+    database_url_unpooled: str = Field(
+        default="",
+        validation_alias="DATABASE_URL_UNPOOLED",
+    )
+
+    # TELEGRAM
+    telegram_bot_token: str = Field(
+        default="",
+        validation_alias="TELEGRAM_BOT_TOKEN",
+    )
+
+    telegram_chat_id: str = Field(
+        default="",
+        validation_alias="TELEGRAM_CHAT_ID",
+    )
+
+    # EMAIL / SMTP
+    smtp_server: str = Field(
+        default="smtp.gmail.com",
+        validation_alias="SMTP_SERVER",
+    )
+
+    smtp_port: int = Field(
+        default=587,
+        validation_alias="SMTP_PORT",
+    )
+
+    email_user: str = Field(
+        default="",
+        validation_alias="EMAIL_USER",
+    )
+
+    email_password: str = Field(
+        default="",
+        validation_alias="EMAIL_PASSWORD",
+    )
+
+    # VALIDACIONES
     @field_validator("trading_mode")
     @classmethod
     def validate_trading_mode(cls, value: str) -> str:
         if value.strip().lower() != "paper":
-            raise ValueError("TRADING_MODE debe ser exactamente 'paper'")
+            raise ValueError(
+                "TRADING_MODE debe ser exactamente 'paper'"
+            )
+
         return "paper"
 
     @field_validator("apca_api_base_url")
     @classmethod
     def validate_paper_url(cls, value: str) -> str:
+
         normalized = value.strip().rstrip("/")
+
         if normalized not in PAPER_API_URLS:
             raise ValueError(
                 "APCA_API_BASE_URL debe ser el endpoint Paper oficial "
                 "(https://paper-api.alpaca.markets, opcionalmente con /v2)"
             )
+
         return normalized
 
+
+    # MÉTODOS AUXILIARES
     def has_credentials(self) -> bool:
         return bool(
             self.alpaca_api_key.strip()
@@ -57,3 +119,17 @@ class Settings(BaseSettings):
             and not self.alpaca_secret_key.startswith("replace_with")
         )
 
+    def has_telegram_credentials(self) -> bool:
+        return bool(
+            self.telegram_bot_token.strip()
+            and self.telegram_chat_id.strip()
+        )
+
+    def has_email_credentials(self) -> bool:
+        return bool(
+            self.email_user.strip()
+            and self.email_password.strip()
+            and self.smtp_server.strip()
+        )
+
+settings = Settings()
