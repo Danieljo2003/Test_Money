@@ -9,7 +9,7 @@ from decimal import ROUND_DOWN, Decimal
 from math import isfinite
 from typing import Any
 
-from sqlalchemy import func, or_, select
+from sqlalchemy import and_, func, or_, select
 from sqlalchemy.exc import IntegrityError, OperationalError
 from sqlalchemy.orm import Session
 
@@ -32,11 +32,22 @@ from app.strategies.crypto_trend import (
     completed_four_hour_bars,
     generate_crypto_trend_signal,
 )
+from app.strategies.equity_breakout import (
+    DAILY_HISTORY_DAYS,
+    INTRADAY_HISTORY_DAYS,
+    RATIONALE_PREFIX,
+    TIMEFRAME,
+    completed_intraday_bars,
+    generate_equity_breakout_signal,
+    parse_timestamp,
+)
 from app.strategies.trend_momentum import generate_trend_momentum_signal
 
 
 logger = logging.getLogger(__name__)
 POLL_INTERVAL_SECONDS = 300
+# Alpaca tarda unos segundos en publicar la vela que acaba de cerrar.
+CANDLE_PUBLISH_DELAY_SECONDS = 10
 MAX_BAR_AGE_SECONDS = 360
 MAX_TRADE_AGE_SECONDS = 60
 MAX_CRYPTO_BAR_AGE_SECONDS = 2 * 60 * 60
@@ -49,8 +60,23 @@ NO_FILL_CONFIRMATION_SECONDS = 10 * 60
 CRYPTO_STOP_LIMIT_OFFSET = 0.02
 CANCEL_CONFIRMATION_ATTEMPTS = 5
 PROTECTIVE_ORDER_PREFIX = "pb-stop-"
-PROTECTIVE_ORDER_TYPE = "crypto_stop_limit"
+PROTECTIVE_ORDER_TYPES = ("crypto_stop_limit", "equity_stop")
 ENTRY_ORDER_TYPES = ("market_bracket", "crypto_market")
+EQUITY_BREAKOUT_ORDER_TYPE = "equity_breakout"
+# La ruptura reparte la cuenta en 5 posiciones de 20%. En la simulación llegó a
+# caer 22%, así que el límite general de 5% la dejaría bloqueada.
+EQUITY_BREAKOUT_RISK = RiskConfig(
+    max_risk_per_trade=0.03,
+    max_daily_loss=0.03,
+    max_weekly_loss=0.06,
+    max_drawdown=0.25,
+    max_trades_per_day=5,
+    max_open_positions=5,
+    max_asset_exposure=0.20,
+    max_total_exposure=1.0,
+)
+# Con el efectivo casi agotado no vale la pena abrir una posición diminuta.
+MINIMUM_POSITION_FRACTION = 0.2
 EXIT_ORDER_TYPES = ("market_exit", "crypto_market_exit")
 NOT_EXECUTED_STATUSES = (
     "cancelled_before_submit",
@@ -237,13 +263,18 @@ class PaperTradingBot:
             session.commit()
         self._last_decision = reason
 
-    def _orders_today(self, session: Session, now: datetime) -> int:
+    def _orders_today(
+        self,
+        session: Session,
+        now: datetime,
+        order_types: tuple[str, ...] = ENTRY_ORDER_TYPES,
+    ) -> int:
         day_start = datetime.combine(now.date(), time.min, tzinfo=timezone.utc)
         return int(
             session.scalar(
                 select(func.count(Order.id)).where(
                     Order.submitted_at >= day_start,
-                    Order.order_type.in_(ENTRY_ORDER_TYPES),
+                    Order.order_type.in_(order_types),
                     Order.status.not_in(NOT_EXECUTED_STATUSES),
                 )
             )
@@ -421,7 +452,7 @@ class PaperTradingBot:
                 local_order.status = broker_order["status"]
                 if signal is None:
                     continue
-                if local_order.order_type == PROTECTIVE_ORDER_TYPE:
+                if local_order.order_type in PROTECTIVE_ORDER_TYPES:
                     if broker_order["status"] == "filled":
                         signal.status = "closed"
                 elif local_order.order_type in EXIT_ORDER_TYPES:
@@ -803,16 +834,217 @@ class PaperTradingBot:
             datetime.fromisoformat(bars[-1]["timestamp"]),
         )
 
+    def _load_breakout_signal(
+        self,
+        symbol: str,
+        now: datetime,
+    ) -> tuple[dict[str, Any], datetime] | None:
+        """Devuelve la señal de 5 minutos y el inicio de la vela evaluada."""
+        intraday = self._client.get_historical_bars(
+            symbol,
+            timeframe=TIMEFRAME,
+            days=INTRADAY_HISTORY_DAYS,
+        )
+        bars = completed_intraday_bars(intraday["bars"], now)
+        if not bars:
+            return None
+        daily = self._client.get_historical_bars(
+            symbol,
+            timeframe="1Day",
+            days=DAILY_HISTORY_DAYS,
+        )
+        return (
+            generate_equity_breakout_signal(bars, daily["bars"]),
+            parse_timestamp(bars[-1]["timestamp"]),
+        )
+
+    @staticmethod
+    def _adjust_stop_for_split(
+        signal: dict[str, Any],
+        position: dict[str, Any],
+    ) -> dict[str, Any]:
+        """Tras un split, Alpaca cambia el precio de entrada pero no el registro."""
+        if not signal["entry_price"] or signal["stop_loss"] is None:
+            return signal
+        ratio = float(position["average_entry_price"]) / signal["entry_price"]
+        if 0.8 < ratio < 1.25:
+            return signal
+        return {**signal, "stop_loss": signal["stop_loss"] * ratio}
+
+    def _breakout_position_symbols(self, positions: list[dict[str, Any]]) -> set[str]:
+        """Símbolos abiertos cuya última señal es de ruptura en 5 minutos."""
+        result = set()
+        with Session(self._engine) as session:
+            for position in positions:
+                rationale = session.scalar(
+                    select(TradingSignal.rationale)
+                    .where(TradingSignal.symbol == position["symbol"])
+                    .order_by(TradingSignal.id.desc())
+                    .limit(1)
+                )
+                if rationale and rationale.startswith(RATIONALE_PREFIX):
+                    result.add(position["symbol"])
+        return result
+
+    def _process_equity_breakouts(
+        self,
+        *,
+        account: PaperAccountSnapshot,
+        positions: list[dict[str, Any]],
+        open_orders: list[dict[str, Any]],
+        risk_state: RiskState,
+        now: datetime,
+    ) -> int:
+        """Compra las rupturas de la última vela; devuelve cuántas compró."""
+        held_symbols = self._breakout_position_symbols(positions)
+        if len(held_symbols) >= EQUITY_BREAKOUT_RISK.max_open_positions:
+            return 0
+        busy = {item["symbol"] for item in (*positions, *open_orders)}
+        candidates = []
+        bought = 0
+        for symbol in self._active_symbols:
+            if symbol in busy:
+                continue
+            loaded = self._load_breakout_signal(symbol, now)
+            if loaded is None or loaded[0]["direction"] != "long":
+                continue
+            signal, bar_time = loaded
+            bar_age = (now - (bar_time + timedelta(minutes=5))).total_seconds()
+            # Una ruptura de una vela vieja ya no tiene el mismo precio.
+            if bar_age <= MAX_BAR_AGE_SECONDS:
+                candidates.append((-signal["strength"], symbol, signal, bar_time))
+        risk_manager = RiskManager(EQUITY_BREAKOUT_RISK)
+        minimum_notional = (
+            min(account.equity, EQUITY_BREAKOUT_RISK.authorized_capital)
+            * EQUITY_BREAKOUT_RISK.max_asset_exposure
+            * MINIMUM_POSITION_FRACTION
+        )
+        cash = min(account.buying_power, account.cash)
+        for _, symbol, signal, bar_time in sorted(candidates, key=lambda item: item[:2]):
+            if not self._armed.is_set():
+                break
+            latest_trade = self._client.get_latest_trade(symbol)
+            trade_age = (
+                datetime.now(timezone.utc)
+                - datetime.fromisoformat(
+                    latest_trade["timestamp"].replace("Z", "+00:00")
+                )
+            ).total_seconds()
+            if not 0 <= trade_age <= MAX_TRADE_AGE_SECONDS:
+                self._log_decision(
+                    symbol=symbol,
+                    decision="blocked",
+                    reason="El último precio IEX no es suficientemente reciente.",
+                    details={"data_age_seconds": trade_age},
+                )
+                continue
+            entry = float(latest_trade["price"])
+            stop = round(entry - (signal["entry_price"] - signal["stop_loss"]), 2)
+            with Session(self._engine) as session:
+                trades_today = self._orders_today(
+                    session, now, (EQUITY_BREAKOUT_ORDER_TYPE,)
+                )
+            decision = risk_manager.evaluate(
+                symbol=symbol,
+                side="long",
+                entry_price=entry,
+                stop_loss=stop,
+                take_profit=None,
+                context=RiskContext(
+                    equity=account.equity,
+                    buying_power=max(cash, 0.0),
+                    daily_pnl=account.equity - account.last_equity,
+                    weekly_pnl=risk_state.weekly_pnl,
+                    high_watermark=risk_state.high_watermark,
+                    trades_today=trades_today,
+                    open_positions=len(held_symbols),
+                    asset_exposure=0.0,
+                    total_exposure=sum(
+                        abs(float(item["market_value"])) for item in positions
+                    ),
+                    data_age_seconds=trade_age,
+                    kill_switch_active=risk_state.emergency_stop,
+                ),
+            )
+            if not decision["allowed"]:
+                self._log_decision(
+                    symbol=symbol,
+                    decision="blocked",
+                    reason=str(decision["reason"]),
+                    details={"risk": decision},
+                )
+                continue
+            if float(decision["notional"]) < minimum_notional:
+                break
+            quantity = int(decision["quantity"])
+            client_order_id = self._client_order_id(symbol, "long", bar_time)
+            if not self._register_order(
+                client_order_id=client_order_id,
+                symbol=symbol,
+                side="long",
+                quantity=quantity,
+                entry=entry,
+                stop=stop,
+                target=None,
+                bar_timestamp=bar_time,
+                rationale=(
+                    f"{RATIONALE_PREFIX} {signal['reason']} Salida al cerrar bajo "
+                    "el mínimo de 10 sesiones o por stop de 3 ATR."
+                ),
+                order_type=EQUITY_BREAKOUT_ORDER_TYPE,
+            ):
+                continue
+            try:
+                result = self._client.submit_market_order(
+                    symbol=symbol,
+                    quantity=quantity,
+                    side="buy",
+                    client_order_id=client_order_id,
+                )
+            except AlpacaConnectionError as exc:
+                self._update_order(
+                    client_order_id,
+                    status="submission_unknown",
+                    signal_status="review_required",
+                )
+                raise PaperBotError(str(exc)) from exc
+            self._update_order(
+                client_order_id,
+                status=result["status"],
+                broker_order_id=result["id"],
+                signal_status="submitted",
+            )
+            self._last_order = result
+            self._last_decision = f"Orden Paper enviada para {symbol}."
+            self._notify(
+                "Compra Paper",
+                f"{symbol} × {quantity} a ~{entry}. Stop {stop:.2f}.",
+            )
+            cash -= float(decision["notional"])
+            held_symbols.add(symbol)
+            positions.append(
+                {
+                    "symbol": symbol,
+                    "quantity": quantity,
+                    "market_value": float(decision["notional"]),
+                }
+            )
+            open_orders.append({"symbol": symbol})
+            bought += 1
+        return bought
+
     def _active_signal(self, symbol: str, *, include_filled: bool) -> dict[str, Any] | None:
-        statuses = ["managed_position", "exit_pending"]
-        if include_filled:
-            statuses.append("filled")
+        active = TradingSignal.status.in_(("managed_position", "exit_pending"))
+        filled = TradingSignal.status == "filled"
+        if not include_filled:
+            # Las bracket de acciones ya las gestiona Alpaca; las rupturas no.
+            filled = and_(filled, TradingSignal.rationale.startswith(RATIONALE_PREFIX))
         with Session(self._engine) as session:
             signal = session.scalar(
                 select(TradingSignal)
                 .where(
                     TradingSignal.symbol == symbol,
-                    TradingSignal.status.in_(statuses),
+                    or_(active, filled),
                 )
                 .order_by(TradingSignal.id.desc())
                 .limit(1)
@@ -823,6 +1055,7 @@ class PaperTradingBot:
                 "id": signal.id,
                 "direction": signal.direction,
                 "status": signal.status,
+                "is_breakout": signal.rationale.startswith(RATIONALE_PREFIX),
                 "entry_price": (
                     float(signal.entry_price) if signal.entry_price is not None else None
                 ),
@@ -946,6 +1179,7 @@ class PaperTradingBot:
                 "id": signal.id,
                 "direction": signal.direction,
                 "status": signal.status,
+                "is_breakout": False,
                 "entry_price": entry,
                 "stop_loss": stop,
                 "take_profit": target,
@@ -1040,31 +1274,48 @@ class PaperTradingBot:
         now: datetime,
     ) -> None:
         """Deja el stop en Alpaca; si falla, sigue la vigilancia local."""
-        spec = self._crypto_spec(symbol)
-        quantity = self._round_down(quantity, spec.get("min_trade_increment", 1e-9))
-        price_step = spec.get("price_increment", 0.01)
-        stop_price = self._round_down(signal["stop_loss"], price_step)
-        limit_price = self._round_down(
-            signal["stop_loss"] * (1 - CRYPTO_STOP_LIMIT_OFFSET), price_step
-        )
-        if (
-            quantity <= 0
-            or quantity < spec.get("min_order_size", 0.0)
-            or limit_price <= 0
-        ):
-            return
         client_order_id = (
             f"{PROTECTIVE_ORDER_PREFIX}{symbol.lower().replace('/', '-')}"
             f"-{signal['id']}-{now.strftime('%Y%m%d%H%M%S')}"
         )
+        limit_price: float | None = None
         try:
-            result = self._client.submit_crypto_stop_limit_order(
-                symbol=symbol,
-                quantity=quantity,
-                stop_price=stop_price,
-                limit_price=limit_price,
-                client_order_id=client_order_id,
-            )
+            if symbol in CRYPTO_SCANNER_SYMBOLS:
+                order_type = "crypto_stop_limit"
+                spec = self._crypto_spec(symbol)
+                quantity = self._round_down(
+                    quantity, spec.get("min_trade_increment", 1e-9)
+                )
+                price_step = spec.get("price_increment", 0.01)
+                stop_price = self._round_down(signal["stop_loss"], price_step)
+                limit_price = self._round_down(
+                    signal["stop_loss"] * (1 - CRYPTO_STOP_LIMIT_OFFSET), price_step
+                )
+                if (
+                    quantity <= 0
+                    or quantity < spec.get("min_order_size", 0.0)
+                    or limit_price <= 0
+                ):
+                    return
+                result = self._client.submit_crypto_stop_limit_order(
+                    symbol=symbol,
+                    quantity=quantity,
+                    stop_price=stop_price,
+                    limit_price=limit_price,
+                    client_order_id=client_order_id,
+                )
+            else:
+                order_type = "equity_stop"
+                quantity = int(quantity)
+                stop_price = round(signal["stop_loss"], 2)
+                if quantity < 1:
+                    return
+                result = self._client.submit_equity_stop_order(
+                    symbol=symbol,
+                    quantity=quantity,
+                    stop_price=stop_price,
+                    client_order_id=client_order_id,
+                )
         except AlpacaConnectionError as exc:
             self._log_decision(
                 symbol=symbol,
@@ -1084,10 +1335,12 @@ class PaperTradingBot:
                     broker_order_id=result["id"],
                     symbol=symbol,
                     side="sell",
-                    order_type=PROTECTIVE_ORDER_TYPE,
+                    order_type=order_type,
                     status=result["status"],
                     quantity=Decimal(str(quantity)),
-                    limit_price=Decimal(str(limit_price)),
+                    limit_price=(
+                        None if limit_price is None else Decimal(str(limit_price))
+                    ),
                     stop_price=Decimal(str(stop_price)),
                     submitted_at=datetime.now(timezone.utc),
                 )
@@ -1126,7 +1379,7 @@ class PaperTradingBot:
             None,
         )
 
-    def _manage_crypto_position(
+    def _manage_strategy_position(
         self,
         *,
         position: dict[str, Any],
@@ -1135,7 +1388,13 @@ class PaperTradingBot:
         now: datetime,
     ) -> None:
         symbol = position["symbol"]
-        latest_trade = self._client.get_crypto_latest_trade(symbol)
+        if symbol in CRYPTO_SCANNER_SYMBOLS:
+            load_signal = self._load_crypto_signal
+            latest_trade = self._client.get_crypto_latest_trade(symbol)
+        else:
+            load_signal = self._load_breakout_signal
+            latest_trade = self._client.get_latest_trade(symbol)
+            signal = self._adjust_stop_for_split(signal, position)
         trade_age = (
             datetime.now(timezone.utc)
             - datetime.fromisoformat(latest_trade["timestamp"].replace("Z", "+00:00"))
@@ -1148,9 +1407,9 @@ class PaperTradingBot:
             elif signal["take_profit"] is not None and price >= signal["take_profit"]:
                 exit_reason = "take_profit"
         if exit_reason is None:
-            loaded = self._load_crypto_signal(symbol, now)
+            loaded = load_signal(symbol, now)
             if loaded and loaded[0]["direction"] == "exit":
-                exit_reason = "technical_trend_reversal"
+                exit_reason = "strategy_exit"
 
         if exit_reason is None:
             if not protective_orders and signal["stop_loss"] is not None:
@@ -1223,8 +1482,10 @@ class PaperTradingBot:
             if signal["status"] != "managed_position":
                 continue
 
-            if symbol in CRYPTO_SCANNER_SYMBOLS:
-                self._manage_crypto_position(
+            if signal["is_breakout"] and not market_open:
+                continue
+            if symbol in CRYPTO_SCANNER_SYMBOLS or signal["is_breakout"]:
+                self._manage_strategy_position(
                     position=position,
                     signal=signal,
                     protective_orders=protective_orders.get(symbol, []),
@@ -1514,10 +1775,30 @@ class PaperTradingBot:
             )
             self._last_cycle = now
             return
+        if (
+            clock["is_open"]
+            and self._settings.equity_breakout_enabled
+        ):
+            if self._process_equity_breakouts(
+                account=account,
+                positions=positions,
+                open_orders=open_orders,
+                risk_state=state,
+                now=now,
+            ):
+                # El efectivo leído al inicio ya no es válido para más compras.
+                self._last_cycle = now
+                return
+        # Las rupturas tienen sus propios límites; si contaran aquí, dejarían sin
+        # cupo a las demás estrategias.
+        breakout_symbols = self._breakout_position_symbols(positions)
+        positions = [item for item in positions if item["symbol"] not in breakout_symbols]
         if clock["is_open"] and self._settings.equity_entries_enabled:
             for symbol in self._active_symbols:
                 if not self._armed.is_set():
                     break
+                if symbol in breakout_symbols:
+                    continue
                 self._process_symbol(
                     symbol,
                     account=account,
@@ -1525,7 +1806,12 @@ class PaperTradingBot:
                     open_orders=open_orders,
                     risk_state=state,
                 )
-        for symbol in self._active_crypto_symbols:
+        crypto_symbols = (
+            self._active_crypto_symbols
+            if self._settings.crypto_entries_enabled
+            else ()
+        )
+        for symbol in crypto_symbols:
             if not self._armed.is_set():
                 break
             self._process_crypto_symbol(
@@ -1566,6 +1852,12 @@ class PaperTradingBot:
             f"{self._last_error} Las posiciones abiertas necesitan revisión.",
         )
 
+    @staticmethod
+    def _seconds_until_next_cycle(now: datetime) -> float:
+        """Espera al cierre de la próxima vela de 5 minutos."""
+        elapsed = (now.timestamp() - CANDLE_PUBLISH_DELAY_SECONDS) % POLL_INTERVAL_SECONDS
+        return POLL_INTERVAL_SECONDS - elapsed
+
     async def _run(self) -> None:
         while self._armed.is_set():
             try:
@@ -1581,7 +1873,9 @@ class PaperTradingBot:
                 try:
                     await asyncio.wait_for(
                         self._wake.wait(),
-                        timeout=POLL_INTERVAL_SECONDS,
+                        timeout=self._seconds_until_next_cycle(
+                            datetime.now(timezone.utc)
+                        ),
                     )
                 except asyncio.TimeoutError:
                     pass
@@ -1660,6 +1954,54 @@ class PaperTradingBot:
         self._last_decision = "Kill switch restablecido; el bot sigue pausado."
         return self.status()
 
+    def activity(self, limit: int = 40) -> list[dict[str, Any]]:
+        """Decisiones y órdenes recientes, de la más nueva a la más antigua."""
+        with Session(self._engine) as session:
+            events = [
+                {
+                    "id": f"event-{event.id}",
+                    "kind": event.decision,
+                    "symbol": event.symbol,
+                    "text": event.reason,
+                    "at": self._utc_iso(event.created_at),
+                }
+                for event in session.scalars(
+                    select(RiskEvent)
+                    .where(RiskEvent.decision.in_(("blocked", "exit_submitted")))
+                    .order_by(RiskEvent.id.desc())
+                    .limit(limit)
+                )
+            ]
+            orders = [
+                {
+                    "id": f"order-{order.id}",
+                    "kind": (
+                        "stop"
+                        if order.order_type in PROTECTIVE_ORDER_TYPES
+                        else order.side
+                    ),
+                    "symbol": order.symbol,
+                    "text": f"{float(order.quantity):g} unidades",
+                    "status": order.status,
+                    "at": self._utc_iso(order.submitted_at),
+                }
+                for order in session.scalars(
+                    select(Order)
+                    .where(Order.submitted_at.is_not(None))
+                    .order_by(Order.submitted_at.desc(), Order.id.desc())
+                    .limit(limit)
+                )
+            ]
+        return sorted(
+            events + orders, key=lambda item: item["at"], reverse=True
+        )[:limit]
+
+    @staticmethod
+    def _utc_iso(value: datetime) -> str:
+        if value.tzinfo is None:
+            value = value.replace(tzinfo=timezone.utc)
+        return value.astimezone(timezone.utc).isoformat()
+
     def status(self) -> dict[str, Any]:
         emergency_stop = False
         aggression_level = 5
@@ -1732,8 +2074,11 @@ class PaperTradingBot:
                 else sorted(INITIAL_SYMBOLS)
             ),
             "crypto_symbols": list(self._active_crypto_symbols),
+            "equity_breakout_enabled": self._settings.equity_breakout_enabled,
             "equity_entries_enabled": self._settings.equity_entries_enabled,
-            "crypto_trading_enabled": bool(self._active_crypto_symbols),
+            "crypto_trading_enabled": self._settings.crypto_entries_enabled,
+            "max_open_positions": EQUITY_BREAKOUT_RISK.max_open_positions,
+            "max_asset_exposure": EQUITY_BREAKOUT_RISK.max_asset_exposure,
             "managed_positions": list(managed_positions.values()),
             "last_cycle": self._last_cycle.isoformat() if self._last_cycle else None,
             "last_decision": self._last_decision,

@@ -1,0 +1,167 @@
+"use client";
+
+import { useCallback, useEffect, useState, useSyncExternalStore } from "react";
+
+const apiBase =
+  process.env.NEXT_PUBLIC_API_BASE_URL ?? "http://127.0.0.1:8000";
+
+export type Account = {
+  status: string;
+  cash: number;
+  equity: number;
+  last_equity: number;
+};
+export type Position = {
+  symbol: string;
+  quantity: number;
+  average_entry_price: number;
+  market_value: number;
+  unrealized_pl: number;
+  unrealized_pl_percent: number;
+};
+export type ScanEntry = {
+  symbol: string;
+  direction: "long" | "exit" | "none";
+  reason: string;
+  last_bar_at?: string;
+  previous_close?: number | null;
+  close?: number;
+  entry_level?: number;
+  exit_level?: number;
+  uptrend?: boolean;
+};
+export type Scan = {
+  generated_at: string;
+  market: { is_open: boolean; next_open: string; next_close: string };
+  symbols: ScanEntry[];
+};
+export type Trade = {
+  id: string;
+  symbol: string;
+  side: "buy" | "sell";
+  quantity: number;
+  price: number;
+  filled_at: string;
+};
+export type ActivityEvent = {
+  id: string;
+  kind: "buy" | "sell" | "stop" | "blocked" | "exit_submitted";
+  symbol: string | null;
+  text: string;
+  status?: string;
+  at: string;
+};
+export type BotStatus = {
+  armed: boolean;
+  emergency_stop: boolean;
+  aggression_level: number;
+  crypto_trading_enabled: boolean;
+  equity_entries_enabled: boolean;
+  equity_breakout_enabled: boolean;
+  max_open_positions: number;
+  max_asset_exposure: number;
+  managed_positions: { symbol: string; stop_loss: number | null }[];
+  last_cycle: string | null;
+  last_decision: string;
+  last_error: string | null;
+  last_order: {
+    client_order_id: string;
+    broker_order_id: string | null;
+    symbol: string;
+    side: string;
+    quantity: number;
+    status: string;
+  } | null;
+};
+export type Bar = {
+  timestamp: string;
+  open: number;
+  high: number;
+  low: number;
+  close: number;
+};
+export type EquityPoint = { time: number; equity: number };
+
+async function request<T>(path: string, init?: RequestInit): Promise<T> {
+  let response: Response;
+  try {
+    response = await fetch(`${apiBase}${path}`, { cache: "no-store", ...init });
+  } catch (error) {
+    if (error instanceof DOMException && error.name === "AbortError") throw error;
+    throw new Error(
+      `No hay conexión con el backend en ${apiBase}. Comprueba que esté encendido.`,
+    );
+  }
+  if (!response.ok) {
+    const body = (await response.json().catch(() => null)) as
+      | { detail?: unknown }
+      | null;
+    throw new Error(
+      typeof body?.detail === "string"
+        ? body.detail
+        : `El backend respondió con el error ${response.status}.`,
+    );
+  }
+  return (await response.json()) as T;
+}
+
+export function post<T>(path: string, body?: object): Promise<T> {
+  return request<T>(path, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: body ? JSON.stringify(body) : undefined,
+  });
+}
+
+/** Consulta `path` cada `intervalMs` y conserva el último dato si una falla. */
+export function usePolling<T>(path: string, intervalMs: number) {
+  const [result, setResult] = useState<{ path: string; data: T } | null>(null);
+  const [failure, setFailure] = useState<{ path: string; error: string } | null>(null);
+  const [version, setVersion] = useState(0);
+
+  useEffect(() => {
+    const controller = new AbortController();
+    let timeoutId = 0;
+    async function load() {
+      try {
+        const data = await request<T>(path, { signal: controller.signal });
+        if (controller.signal.aborted) return;
+        setResult({ path, data });
+        setFailure(null);
+      } catch (error) {
+        if (controller.signal.aborted) return;
+        setFailure({
+          path,
+          error: error instanceof Error ? error.message : "Error inesperado.",
+        });
+      }
+      timeoutId = window.setTimeout(() => void load(), intervalMs);
+    }
+    timeoutId = window.setTimeout(() => void load(), 0);
+    return () => {
+      controller.abort();
+      window.clearTimeout(timeoutId);
+    };
+  }, [path, intervalMs, version]);
+
+  const refresh = useCallback(() => setVersion((current) => current + 1), []);
+  return {
+    data: result?.path === path ? result.data : null,
+    error: failure?.path === path ? failure.error : "",
+    refresh,
+  };
+}
+
+function subscribeToSeconds(onChange: () => void) {
+  const intervalId = window.setInterval(onChange, 1000);
+  return () => window.clearInterval(intervalId);
+}
+
+/** Segundos desde 1970; 0 mientras el servidor genera la página. */
+export function useNow() {
+  return useSyncExternalStore(
+    subscribeToSeconds,
+    () => Math.floor(Date.now() / 1000),
+    () => 0,
+  );
+}

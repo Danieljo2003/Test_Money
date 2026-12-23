@@ -146,6 +146,7 @@ def test_historical_bars_use_iex_and_return_readable_data(mocker):
     result = client.get_historical_bars("spy", timeframe="5Min", days=7)
 
     request = mock_data_client.return_value.get_stock_bars.call_args.args[0]
+    assert request.adjustment.value == "all"
     assert request.feed.value == "iex"
     assert result["feed"] == "iex"
     assert result["bar_count"] == 1
@@ -768,3 +769,24 @@ def test_equity_bracket_protection_survives_the_market_close(mocker):
     request = mock_trading_client.return_value.submit_order.call_args.args[0]
     assert request.order_class.value == "bracket"
     assert request.time_in_force.value == "gtc"
+
+
+def test_equity_stop_order_is_a_gtc_sell(mocker):
+    mock_trading_client = patch_paper_trading_client(mocker)
+    mock_trading_client.return_value.submit_order.return_value = SimpleNamespace(
+        id="stop-1", client_order_id="pb-stop-1", status="new", qty="10"
+    )
+    client = AlpacaPaperClient(valid_settings())
+    client.submit_equity_stop_order(
+        symbol="AAPL", quantity=10, stop_price=95.123, client_order_id="pb-stop-1"
+    )
+
+    request = mock_trading_client.return_value.submit_order.call_args.args[0]
+    assert request.type.value == "stop"
+    assert request.side.value == "sell"
+    assert request.time_in_force.value == "gtc"
+    assert request.stop_price == 95.12
+    with pytest.raises(ValueError, match="no permitido"):
+        client.submit_equity_stop_order(
+            symbol="TSLA", quantity=1, stop_price=1, client_order_id="x"
+        )

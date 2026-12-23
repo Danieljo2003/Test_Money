@@ -17,7 +17,7 @@ from app.brokers.alpaca.paper_trading import (
 )
 from app.core.config import Settings
 from app.database.base import Base
-from app.database.models import Order, TradingSignal
+from app.database.models import Order, RiskEvent, TradingSignal
 from app.main import AggressionLevelRequest
 
 
@@ -32,6 +32,7 @@ class FakePaperClient:
         self.open_orders = []
         self.positions = []
         self.stop_orders = []
+        self.clock_open = False
 
     def verify_paper_environment(self):
         return None
@@ -55,15 +56,18 @@ class FakePaperClient:
         return []
 
     def get_positions(self):
-        return self.positions
+        return list(self.positions)
 
     def get_open_orders(self):
-        return self.open_orders
+        return list(self.open_orders)
 
     def cancel_order(self, order_id):
         self.open_orders = [
             order for order in self.open_orders if order["id"] != order_id
         ]
+
+    def submit_equity_stop_order(self, **order):
+        return self.submit_crypto_stop_limit_order(**order)
 
     def submit_crypto_stop_limit_order(self, **order):
         self.stop_orders.append(order)
@@ -77,7 +81,7 @@ class FakePaperClient:
         return []
 
     def get_market_clock(self):
-        return {"is_open": False}
+        return {"is_open": self.clock_open}
 
     def get_crypto_historical_bars(self, symbol, timeframe="1Hour", days=30):
         self.crypto_bar_requests.append((symbol, timeframe, days))
@@ -95,7 +99,7 @@ class FakePaperClient:
     def submit_market_order(self, **order):
         self.submitted_orders.append(order)
         return {
-            "id": "broker-market-order",
+            "id": f"broker-market-order-{len(self.submitted_orders)}",
             "client_order_id": order["client_order_id"],
             "status": "filled",
             "symbol": order["symbol"],
@@ -279,11 +283,15 @@ def test_crypto_entry_uses_fractional_quantity_and_paper_market_order(tmp_path, 
     bot.close()
 
 
-def test_crypto_cycle_runs_when_equity_market_is_closed(tmp_path):
+def test_crypto_cycle_runs_only_when_enabled(tmp_path):
     bot = create_test_bot(tmp_path)
     bot._active_crypto_symbols = ("BTC/USD",)
     bot._armed.set()
 
+    bot._run_cycle()
+    assert bot._client.crypto_bar_requests == []
+
+    bot._settings.crypto_entries_enabled = True
     bot._run_cycle()
 
     assert bot._client.get_market_clock()["is_open"] is False
@@ -632,3 +640,207 @@ def test_equity_entries_are_disabled_by_default(tmp_path, mocker):
     bot._run_cycle()
     process.assert_called_once()
     bot.close()
+
+
+BREAKOUT_SIGNAL = {
+    "direction": "long",
+    "reason": "Ruptura de prueba.",
+    "entry_price": 100.0,
+    "stop_loss": 94.0,
+    "take_profit": None,
+}
+
+
+@pytest.fixture
+def breakout_bot(tmp_path, mocker):
+    bot = create_test_bot(tmp_path)
+    now = datetime.now(timezone.utc)
+    bot._client.clock_open = True
+    bot._client.equity_latest_trade = {"price": 101.0, "timestamp": now.isoformat()}
+    bot._active_symbols = ("AAPL", "AMD", "AMZN", "GOOGL", "META", "MSFT")
+    bot._armed.set()
+    # AMD es la ruptura más fuerte y AAPL la más débil.
+    strength = {"AMD": 6, "MSFT": 5, "META": 4, "AMZN": 3, "GOOGL": 2, "AAPL": 1}
+    load = mocker.patch.object(
+        bot,
+        "_load_breakout_signal",
+        side_effect=lambda symbol, now: (
+            {**BREAKOUT_SIGNAL, "strength": 1 + strength[symbol] / 1000},
+            now - timedelta(minutes=5),
+        ),
+    )
+    yield bot, load
+    bot.close()
+
+
+def test_breakouts_buy_the_five_strongest_with_twenty_percent_each(breakout_bot):
+    bot, _ = breakout_bot
+    bot._run_cycle()
+
+    orders = bot._client.submitted_orders
+    assert [order["symbol"] for order in orders] == [
+        "AMD",
+        "MSFT",
+        "META",
+        "AMZN",
+        "GOOGL",
+    ]
+    assert all(order["side"] == "buy" for order in orders)
+    assert sum(order["quantity"] * 101 for order in orders) <= 100_000
+    assert orders[0]["quantity"] == int(20_000 / 101)
+    with Session(bot._engine) as session:
+        signal = session.query(TradingSignal).filter_by(symbol="AMD").one()
+        assert float(signal.stop_loss) == 95.0
+        assert signal.take_profit is None
+
+
+@pytest.mark.parametrize("reason", ["disabled", "stale", "closed"])
+def test_breakouts_do_not_buy_outside_their_conditions(breakout_bot, reason):
+    bot, load = breakout_bot
+    if reason == "disabled":
+        bot._settings.equity_breakout_enabled = False
+    elif reason == "stale":
+        load.side_effect = lambda symbol, now: (
+            {**BREAKOUT_SIGNAL, "strength": 1.01},
+            now - timedelta(minutes=30),
+        )
+    else:
+        bot._client.clock_open = False
+    bot._run_cycle()
+
+    assert bot._client.submitted_orders == []
+
+
+def test_breakout_is_protected_at_the_broker_and_sold_on_exit(breakout_bot, mocker):
+    bot, load = breakout_bot
+    bot._active_symbols = ("AAPL",)
+    bot._run_cycle()
+    bot._client.positions = [
+        {
+            "symbol": "AAPL",
+            "quantity": 198.0,
+            "side": "long",
+            "average_entry_price": 101.0,
+            "market_value": 19_998.0,
+        }
+    ]
+    entry = bot._client.submitted_orders[0]
+    mocker.patch.object(
+        bot._client,
+        "get_recent_orders",
+        return_value=[
+            {
+                "id": "broker-market-order-1",
+                "client_order_id": entry["client_order_id"],
+                "symbol": "AAPL",
+                "status": "filled",
+            }
+        ],
+    )
+    bot._run_cycle()
+
+    assert bot._client.stop_orders[0]["stop_price"] == 95.0
+    assert bot._client.stop_orders[0]["quantity"] == 198
+    assert len(bot._client.submitted_orders) == 1
+
+    bot._client.open_orders = [
+        {
+            "id": "stop-1",
+            "client_order_id": bot._client.stop_orders[0]["client_order_id"],
+            "symbol": "AAPL",
+            "status": "new",
+        }
+    ]
+    load.side_effect = lambda symbol, now: ({"direction": "exit"}, now)
+    bot._run_cycle()
+
+    assert bot._client.open_orders == []
+    assert bot._client.submitted_orders[1]["side"] == "sell"
+    assert bot._client.submitted_orders[1]["quantity"] == 198
+
+
+def test_breakout_positions_do_not_use_the_crypto_limits(breakout_bot, mocker):
+    bot, _ = breakout_bot
+    bot._settings.equity_breakout_enabled = False
+    bot._settings.crypto_entries_enabled = True
+    bot._active_crypto_symbols = ("BTC/USD",)
+    add_signal(bot, symbol="AAPL")
+    with Session(bot._engine) as session:
+        session.query(TradingSignal).one().rationale = "Ruptura de 5 minutos: prueba"
+        session.commit()
+    bot._client.positions = [
+        {
+            "symbol": "AAPL",
+            "quantity": 10.0,
+            "side": "long",
+            "average_entry_price": 100.0,
+            "market_value": 60_000.0,
+        }
+    ]
+    crypto = mocker.patch.object(bot, "_process_crypto_symbol")
+    bot._run_cycle()
+
+    assert crypto.call_args.kwargs["positions"] == []
+
+
+def test_stop_follows_a_stock_split():
+    signal = {"entry_price": 1000.0, "stop_loss": 900.0}
+
+    adjusted = PaperTradingBot._adjust_stop_for_split(
+        signal, {"average_entry_price": 100.0}
+    )
+
+    assert adjusted["stop_loss"] == pytest.approx(90.0)
+    assert (
+        PaperTradingBot._adjust_stop_for_split(
+            signal, {"average_entry_price": 1001.0}
+        )
+        == signal
+    )
+
+
+def test_sixth_breakout_waits_for_a_free_slot(breakout_bot):
+    bot, load = breakout_bot
+    for symbol in ("AMD", "MSFT", "META", "AMZN", "GOOGL"):
+        signal_id = add_signal(bot, symbol=symbol)
+        with Session(bot._engine) as session:
+            signal = session.get(TradingSignal, signal_id)
+            signal.rationale = "Ruptura de 5 minutos: prueba"
+            session.commit()
+    positions = [{"symbol": symbol} for symbol in ("AMD", "MSFT", "META", "AMZN", "GOOGL")]
+
+    bought = bot._process_equity_breakouts(
+        account=bot._client.get_account_snapshot(),
+        positions=positions,
+        open_orders=[],
+        risk_state=RiskState(0.0, 100_000.0, False, 5),
+        now=datetime.now(timezone.utc),
+    )
+
+    assert bought == 0
+    load.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    ("moment", "expected"),
+    [((14, 35, 10), 300), ((14, 35, 9), 1), ((14, 37, 10), 180)],
+)
+def test_cycles_follow_the_candle_close(moment, expected):
+    now = datetime(2026, 12, 23, *moment, tzinfo=timezone.utc)
+    assert PaperTradingBot._seconds_until_next_cycle(now) == expected
+
+
+def test_activity_lists_orders_and_decisions_from_newest(breakout_bot):
+    bot, _ = breakout_bot
+    bot._active_symbols = ("AAPL",)
+    bot._run_cycle()
+    bot._log_decision(symbol="AAPL", decision="blocked", reason="Límite de prueba.")
+    with Session(bot._engine) as session:
+        event = session.query(RiskEvent).filter_by(decision="blocked").one()
+        event.created_at = datetime.now(timezone.utc) + timedelta(minutes=1)
+        session.commit()
+
+    activity = bot.activity()
+
+    assert [item["kind"] for item in activity] == ["blocked", "buy"]
+    assert activity[0]["text"] == "Límite de prueba."

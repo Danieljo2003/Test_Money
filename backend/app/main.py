@@ -1,4 +1,6 @@
 import secrets
+import threading
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 from typing import Literal
 from fastapi import FastAPI, HTTPException, Query
@@ -22,6 +24,7 @@ from app.backtesting.crypto_engine import (
 from app.analysis.indicators import calculate_indicators
 from app.brokers.alpaca.client import (
     CRYPTO_SCANNER_SYMBOLS,
+    INITIAL_SYMBOLS,
     AlpacaConnectionError,
     AlpacaPaperClient,
 )
@@ -36,6 +39,14 @@ from app.strategies.crypto_trend import (
     completed_four_hour_bars,
     generate_crypto_trend_signal,
 )
+from app.strategies.equity_breakout import (
+    DAILY_HISTORY_DAYS,
+    INTRADAY_HISTORY_DAYS,
+    TIMEFRAME,
+    completed_intraday_bars,
+    generate_equity_breakout_signal,
+    regular_session_bars,
+)
 from app.strategies.trend_momentum import generate_trend_momentum_signal
 
 app = FastAPI(
@@ -44,6 +55,10 @@ app = FastAPI(
     version="0.1.0",
 )
 _paper_bot: PaperTradingBot | None = None
+# El escaneo hace 18 consultas; así varias pestañas no agotan el cupo de Alpaca.
+SCAN_CACHE_SECONDS = 45
+_scan_lock = threading.Lock()
+_scan_cache: dict | None = None
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["http://localhost:3000", "http://127.0.0.1:3000"],
@@ -140,6 +155,88 @@ def get_assets() -> dict:
         settings = Settings()
         client = AlpacaPaperClient(settings)
         return {"assets": client.get_initial_assets(), "trading_mode": "paper"}
+    except (AlpacaConnectionError, ValueError) as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+
+@app.get("/api/bot/activity")
+def get_bot_activity(limit: int = Query(default=40, ge=1, le=200)) -> dict:
+    try:
+        return {"events": get_paper_bot().activity(limit)}
+    except (AlpacaConnectionError, PaperBotError, ValueError, SQLAlchemyError) as exc:
+        raise bot_http_error(exc) from exc
+
+@app.get("/api/account/history")
+def get_account_history(period: str = Query(default="1M")) -> dict:
+    try:
+        client = AlpacaPaperClient(Settings())
+        return {"period": period, "points": client.get_equity_history(period)}
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    except AlpacaConnectionError as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+
+@app.get("/api/trades")
+def get_trades(days: int = Query(default=30, ge=1, le=90)) -> dict:
+    try:
+        return {"trades": AlpacaPaperClient(Settings()).get_filled_orders(days)}
+    except (AlpacaConnectionError, ValueError) as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+
+def _scan_symbol(client: AlpacaPaperClient, symbol: str, now: datetime) -> dict:
+    try:
+        intraday = client.get_historical_bars(symbol, TIMEFRAME, INTRADAY_HISTORY_DAYS)
+        daily = client.get_historical_bars(symbol, "1Day", DAILY_HISTORY_DAYS)
+    except AlpacaConnectionError as exc:
+        return {"symbol": symbol, "direction": "none", "reason": str(exc)}
+    bars = completed_intraday_bars(intraday["bars"], now)
+    if not bars:
+        return {
+            "symbol": symbol,
+            "direction": "none",
+            "reason": "No hay velas de 5 minutos disponibles.",
+        }
+    return {
+        "symbol": symbol,
+        "last_bar_at": bars[-1]["timestamp"],
+        "previous_close": next(
+            (
+                bar["close"]
+                for bar in reversed(bars)
+                if bar["timestamp"][:10] != bars[-1]["timestamp"][:10]
+            ),
+            None,
+        ),
+        **generate_equity_breakout_signal(bars, daily["bars"]),
+    }
+
+@app.get("/api/scan/5min")
+def scan_five_minute_market() -> dict:
+    """Qué ve la estrategia en cada acción; no envía órdenes."""
+    global _scan_cache
+    try:
+        client = AlpacaPaperClient(Settings())
+        with _scan_lock:
+            now = datetime.now(timezone.utc)
+            if (
+                _scan_cache is None
+                or (now - _scan_cache["at"]).total_seconds() > SCAN_CACHE_SECONDS
+            ):
+                with ThreadPoolExecutor(max_workers=3) as pool:
+                    symbols = list(
+                        pool.map(
+                            lambda symbol: _scan_symbol(client, symbol, now),
+                            sorted(INITIAL_SYMBOLS),
+                        )
+                    )
+                _scan_cache = {
+                    "at": now,
+                    "payload": {
+                        "generated_at": now.isoformat(),
+                        "market": client.get_market_clock(),
+                        "symbols": symbols,
+                    },
+                }
+            return _scan_cache["payload"]
     except (AlpacaConnectionError, ValueError) as exc:
         raise HTTPException(status_code=503, detail=str(exc)) from exc
 
@@ -316,11 +413,16 @@ def get_market_bars(
     symbol: str,
     timeframe: str = Query(default="1Day"),
     days: int = Query(default=30, ge=1, le=3650),
+    regular_hours: bool = Query(default=False),
 ) -> dict:
     try:
         settings = Settings()
         client = AlpacaPaperClient(settings)
-        return client.get_historical_bars(symbol, timeframe, days)
+        market_data = client.get_historical_bars(symbol, timeframe, days)
+        if regular_hours:
+            bars = regular_session_bars(market_data["bars"])
+            market_data = {**market_data, "bars": bars, "bar_count": len(bars)}
+        return market_data
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
     except AlpacaConnectionError as exc:
