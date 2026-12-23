@@ -315,16 +315,19 @@ def test_twelve_data_error_is_reported(tmp_path):
         client.time_series("EUR/USD", "1h")
 
 
-def test_api_exposes_status_and_guards_start(tmp_path, monkeypatch):
+def test_api_exposes_status_and_guards_start(
+    tmp_path, monkeypatch, authenticated_api_headers
+):
     from fastapi.testclient import TestClient
 
     import app.main as main
 
     engine = engine_for(tmp_path, {"AAPL": 0.004, "EUR/USD": 0.001})
     monkeypatch.setattr(main, "_multiasset", engine)
-    monkeypatch.setattr(main, "_paper_bot", None)
+    monkeypatch.setattr(main, "_paper_bots", {})
     engine.run_cycle()
-    client = TestClient(main.app)
+    assert TestClient(main.app).get("/api/multiasset/status").status_code == 401
+    client = TestClient(main.app, headers=authenticated_api_headers)
     status = client.get("/api/multiasset/status").json()
     assert status["armed"] is False
     assert "AAPL" in {p["symbol"] for p in status["portfolio"]["positions"]}
@@ -335,6 +338,39 @@ def test_api_exposes_status_and_guards_start(tmp_path, monkeypatch):
         "/api/multiasset/start", json={"confirmation": "START_PAPER"}
     )
     assert response.status_code == 409
+
+
+def test_engines_do_not_share_an_alpaca_account(
+    tmp_path, monkeypatch, authenticated_api_headers
+):
+    from types import SimpleNamespace
+
+    from fastapi.testclient import TestClient
+
+    import app.main as main
+
+    monkeypatch.setenv("ALPACA_API_KEY", "cuenta-casper")
+    engine = SimpleNamespace(
+        armed=True, start=lambda: None, status=lambda: {"armed": True}
+    )
+    monkeypatch.setattr(main, "_multiasset", engine)
+    client = TestClient(main.app, headers=authenticated_api_headers)
+    start = {"confirmation": "START_PAPER"}
+
+    async def start_bot():
+        return {"armed": True}
+
+    bot = SimpleNamespace(armed=True, start=start_bot)
+    monkeypatch.setattr(main, "get_paper_bot", lambda _: bot)
+    for key, expected in (("cuenta-casper", 409), ("otra-cuenta", 200)):
+        bot.settings = SimpleNamespace(alpaca_api_key=key)
+        monkeypatch.setattr(main, "_paper_bots", {1: bot})
+        monkeypatch.setattr(
+            main, "get_user_trading_context",
+            lambda _: SimpleNamespace(settings=bot.settings),
+        )
+        assert client.post("/api/bot/start", json=start).status_code == expected
+        assert client.post("/api/multiasset/start", json=start).status_code == expected
 
 
 def test_env_file_with_bom_keeps_first_variable(tmp_path, monkeypatch):

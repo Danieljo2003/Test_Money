@@ -1,10 +1,11 @@
+import logging
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from math import isfinite
 from typing import Any
 
 from alpaca.common.exceptions import APIError
-from alpaca.data.enums import CryptoFeed, DataFeed
+from alpaca.data.enums import Adjustment, CryptoFeed, DataFeed
 from alpaca.data.historical import CryptoHistoricalDataClient, NewsClient
 from alpaca.data.historical import StockHistoricalDataClient
 from alpaca.data.requests import CryptoBarsRequest, CryptoLatestTradeRequest
@@ -23,14 +24,20 @@ from alpaca.trading.enums import (
 )
 from alpaca.trading.requests import (
     GetAssetsRequest,
+    GetOrderByIdRequest,
     GetOrdersRequest,
+    GetPortfolioHistoryRequest,
     MarketOrderRequest,
     StopLimitOrderRequest,
     StopLossRequest,
+    StopOrderRequest,
     TakeProfitRequest,
 )
 
 from app.core.config import PAPER_API_BASE_URL, PAPER_API_URLS, Settings
+
+
+logger = logging.getLogger(__name__)
 
 
 class AlpacaConnectionError(RuntimeError):
@@ -74,6 +81,9 @@ INITIAL_SYMBOLS = frozenset(
 )
 # Los añadidos solo los opera el motor multiactivo; el bot anterior no cambia.
 STOCK_SYMBOLS = INITIAL_SYMBOLS | {"JPM", "XOM", "JNJ", "WMT", "IWM", "TLT"}
+FINISHED_ORDER_STATUSES = frozenset(
+    {"filled", "canceled", "expired", "rejected", "replaced", "done_for_day"}
+)
 CRYPTO_SCANNER_SYMBOLS = ("BTC/USD", "ETH/USD", "SOL/USD")
 DEFAULT_CRYPTO_PRICE_INCREMENT = 0.01
 _CRYPTO_SYMBOL_ALIASES = {
@@ -86,6 +96,7 @@ TIMEFRAMES = {
     "4Hour": TimeFrame(4, TimeFrameUnit.Hour),
     "1Day": TimeFrame(1, TimeFrameUnit.Day),
 }
+EQUITY_HISTORY_TIMEFRAMES = {"1D": "5Min", "1W": "1H", "1M": "1D", "1A": "1D"}
 CRYPTO_TIMEFRAMES = {
     "1Hour": TimeFrame(1, TimeFrameUnit.Hour),
     "1Day": TimeFrame(1, TimeFrameUnit.Day),
@@ -103,7 +114,7 @@ class AlpacaPaperClient:
     def __init__(self, settings: Settings) -> None:
         if not settings.has_credentials():
             raise AlpacaConnectionError(
-                "Faltan ALPACA_API_KEY y ALPACA_SECRET_KEY en backend/.env"
+                "Faltan las credenciales de Alpaca Paper para esta cuenta."
             )
         if settings.trading_mode != "paper":
             raise AlpacaConnectionError("TRADING_MODE no está configurado como paper")
@@ -274,6 +285,63 @@ class AlpacaPaperClient:
             "filled_price": float(order.filled_avg_price or 0),
         }
 
+    def get_filled_orders(self, days: int = 30) -> list[dict[str, Any]]:
+        """Compras y ventas ejecutadas, para el panel."""
+        self.verify_paper_environment()
+        if not 1 <= days <= 90:
+            raise ValueError("days debe estar entre 1 y 90")
+        request = GetOrdersRequest(
+            status=QueryOrderStatus.CLOSED,
+            after=datetime.now(timezone.utc) - timedelta(days=days),
+            limit=500,
+        )
+        try:
+            orders = self._client.get_orders(request)
+        except Exception as exc:
+            raise AlpacaConnectionError(
+                f"No fue posible consultar operaciones Paper: {type(exc).__name__}"
+            ) from exc
+        return [
+            {
+                "id": str(order.id),
+                "symbol": normalize_symbol(str(order.symbol)),
+                "side": str(getattr(order.side, "value", order.side)),
+                "quantity": float(order.filled_qty),
+                "price": float(order.filled_avg_price),
+                "filled_at": order.filled_at.isoformat(),
+                "client_order_id": str(order.client_order_id),
+                "order_type": str(getattr(order.type, "value", order.type)),
+            }
+            for order in orders
+            if order.filled_at and order.filled_avg_price and order.filled_qty
+        ]
+
+    def get_equity_history(self, period: str) -> list[dict[str, Any]]:
+        """Valor de la cuenta en el tiempo, según Alpaca."""
+        self.verify_paper_environment()
+        if period not in EQUITY_HISTORY_TIMEFRAMES:
+            raise ValueError(
+                "Periodo no permitido; opciones: "
+                f"{', '.join(EQUITY_HISTORY_TIMEFRAMES)}"
+            )
+        try:
+            history = self._client.get_portfolio_history(
+                GetPortfolioHistoryRequest(
+                    period=period,
+                    timeframe=EQUITY_HISTORY_TIMEFRAMES[period],
+                )
+            )
+        except Exception as exc:
+            raise AlpacaConnectionError(
+                f"No fue posible consultar el historial Paper: {type(exc).__name__}"
+            ) from exc
+        return [
+            {"time": int(moment), "equity": float(equity)}
+            for moment, equity in zip(history.timestamp, history.equity, strict=True)
+            # Alpaca devuelve cero o nulo antes de abrir la cuenta.
+            if equity
+        ]
+
     def submit_protected_market_order(
         self,
         *,
@@ -431,6 +499,54 @@ class AlpacaPaperClient:
             "quantity": float(order.qty),
         }
 
+    def submit_equity_stop_order(
+        self,
+        *,
+        symbol: str,
+        quantity: int,
+        stop_price: float,
+        client_order_id: str,
+    ) -> dict[str, Any]:
+        """Deja en Alpaca un stop de venta de acciones que no vence al cierre."""
+        self.verify_paper_environment()
+        normalized_symbol = symbol.strip().upper()
+        if normalized_symbol not in INITIAL_SYMBOLS:
+            raise ValueError(f"Símbolo no permitido: {normalized_symbol or '(vacío)'}")
+        if quantity < 1:
+            raise ValueError("quantity debe ser al menos 1")
+        if stop_price <= 0:
+            raise ValueError("El stop debe ser un precio positivo")
+        if not client_order_id.strip():
+            raise ValueError("client_order_id es obligatorio para evitar duplicados")
+        request = StopOrderRequest(
+            symbol=normalized_symbol,
+            qty=quantity,
+            side=OrderSide.SELL,
+            type=OrderType.STOP,
+            time_in_force=TimeInForce.GTC,
+            stop_price=round(stop_price, 2),
+            client_order_id=client_order_id,
+        )
+        try:
+            order = self._client.submit_order(request)
+        except Exception as exc:
+            raise AlpacaConnectionError(
+                f"Alpaca no confirmó el stop de {normalized_symbol}: "
+                f"{type(exc).__name__}"
+            ) from exc
+        if not getattr(order, "id", None):
+            raise AlpacaConnectionError(
+                "Alpaca no devolvió un identificador de orden; revisar el broker."
+            )
+        return {
+            "id": str(order.id),
+            "client_order_id": str(order.client_order_id),
+            "status": str(getattr(order.status, "value", order.status)),
+            "symbol": normalized_symbol,
+            "side": "sell",
+            "quantity": float(order.qty),
+        }
+
     def cancel_order(self, order_id: str) -> None:
         self.verify_paper_environment()
         try:
@@ -439,6 +555,49 @@ class AlpacaPaperClient:
             raise AlpacaConnectionError(
                 f"No fue posible cancelar la orden Paper: {type(exc).__name__}"
             ) from exc
+
+    def _active_bracket_legs(self, order_id: str) -> list[Any]:
+        self.verify_paper_environment()
+        try:
+            order = self._client.get_order_by_id(
+                order_id, GetOrderByIdRequest(nested=True)
+            )
+        except Exception as exc:
+            raise AlpacaConnectionError(
+                f"No fue posible consultar la orden Paper: {type(exc).__name__}"
+            ) from exc
+        return [
+            leg
+            for leg in order.legs or []
+            if str(getattr(leg.status, "value", leg.status))
+            not in FINISHED_ORDER_STATUSES
+        ]
+
+    def has_live_stop(self, order_id: str) -> bool:
+        """Si la bracket ya ejecutada conserva su stop en Alpaca."""
+        return any(
+            leg.stop_price is not None for leg in self._active_bracket_legs(order_id)
+        )
+
+    def cancel_bracket_exits(self, order_id: str) -> bool:
+        """Cancela el stop y el objetivo de una bracket ya ejecutada.
+
+        Devuelve True cuando ninguna de las dos sigue activa, que es cuando
+        Alpaca libera las acciones para cerrar la posición.
+        """
+        active = self._active_bracket_legs(order_id)
+        for leg in active:
+            # Alpaca cancela las dos juntas: la segunda puede no existir ya, y
+            # la próxima consulta confirma el estado.
+            try:
+                self._client.cancel_order_by_id(str(leg.id))
+            except APIError as exc:
+                logger.info("Cancelación pendiente de confirmar: %s", exc.status_code)
+            except Exception as exc:
+                raise AlpacaConnectionError(
+                    f"No fue posible cancelar la orden Paper: {type(exc).__name__}"
+                ) from exc
+        return not active
 
     def get_positions(self) -> list[dict[str, Any]]:
         self.verify_paper_environment()
@@ -490,6 +649,8 @@ class AlpacaPaperClient:
             end=end,
             limit=10000,
             feed=DataFeed.IEX,
+            # Sin ajustar, un split parece un desplome y rompe los promedios.
+            adjustment=Adjustment.ALL,
         )
         try:
             bar_set = self._data_client.get_stock_bars(request)
@@ -580,6 +741,7 @@ class AlpacaPaperClient:
                 "name": asset.name,
                 "exchange": str(asset.exchange),
                 "tradable": bool(asset.tradable),
+                "shortable": bool(asset.shortable and asset.easy_to_borrow),
             }
             for asset in assets
             if asset.symbol in INITIAL_SYMBOLS and asset.tradable

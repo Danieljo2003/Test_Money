@@ -1,10 +1,8 @@
 "use client";
 
 import { AreaSeries, ColorType, createChart, type UTCTimestamp } from "lightweight-charts";
-import { useCallback, useEffect, useRef, useState } from "react";
-
-const apiBase =
-  process.env.NEXT_PUBLIC_API_BASE_URL ?? "http://127.0.0.1:8000";
+import { useEffect, useRef, useState } from "react";
+import { post, usePolling } from "@/lib/api";
 
 type Decision = {
   activo: string;
@@ -123,13 +121,13 @@ function EquityChart({ points }: { points: EquityPoint[] }) {
     const chart = createChart(element, {
       autoSize: true,
       layout: {
-        background: { type: ColorType.Solid, color: "#1a2028" },
-        textColor: "#9aa7b6",
+        background: { type: ColorType.Solid, color: "transparent" },
+        textColor: "#94a0b0",
         attributionLogo: false,
       },
-      grid: { vertLines: { visible: false }, horzLines: { color: "#2e3743" } },
+      grid: { vertLines: { visible: false }, horzLines: { color: "#242e3a" } },
       rightPriceScale: { borderVisible: false },
-      timeScale: { borderColor: "#2e3743", timeVisible: true },
+      timeScale: { borderColor: "#242e3a", timeVisible: true },
       handleScroll: false,
       handleScale: false,
     });
@@ -287,49 +285,26 @@ function MoneySummary({ portfolio }: { portfolio: Status["portfolio"] }) {
 }
 
 export function MultiAssetPanel() {
-  const [status, setStatus] = useState<Status | null>(null);
-  const [error, setError] = useState("");
+  const { data: status, error: loadError, refresh } = usePolling<Status>(
+    "/api/multiasset/status",
+    10_000,
+  );
+  const [actionError, setActionError] = useState("");
   const [busy, setBusy] = useState(false);
   const [selected, setSelected] = useState("");
-
-  const request = useCallback(async (action: string, body?: object) => {
-    try {
-      const response = await fetch(`${apiBase}/api/multiasset/${action}`, {
-        cache: "no-store",
-        ...(action !== "status" && {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: body && JSON.stringify(body),
-        }),
-      });
-      const payload = await response.json().catch(() => null);
-      if (!response.ok) throw new Error(payload?.detail ?? `Error HTTP ${response.status}`);
-      setStatus(payload as Status);
-      setError("");
-      return true;
-    } catch (caught) {
-      setError(
-        caught instanceof TypeError
-          ? "No hay conexión con el backend. Inícialo con npm run start:backend."
-          : caught instanceof Error ? caught.message : "El motor no está disponible.",
-      );
-      return false;
-    }
-  }, []);
-
-  useEffect(() => {
-    const first = window.setTimeout(() => void request("status"), 0);
-    const interval = window.setInterval(() => void request("status"), 10_000);
-    return () => {
-      window.clearTimeout(first);
-      window.clearInterval(interval);
-    };
-  }, [request]);
+  const error = actionError || loadError;
 
   async function act(action: string, body?: object) {
     setBusy(true);
-    await request(action, body);
-    setBusy(false);
+    setActionError("");
+    try {
+      await post(`/api/multiasset/${action}`, body);
+      refresh();
+    } catch (failure) {
+      setActionError(failure instanceof Error ? failure.message : "El motor no está disponible.");
+    } finally {
+      setBusy(false);
+    }
   }
 
   if (!status) {
@@ -396,7 +371,7 @@ export function MultiAssetPanel() {
               )}
             </div>
           </div>
-          <dl className="figures">
+          <dl className="engine-figures">
             <div><dt>Efectivo</dt><dd>{money.format(portfolio.cash)}</dd></div>
             <div><dt>Pérdida de hoy (límite 3%)</dt><dd>{percent.format(portfolio.daily_loss)}</dd></div>
             <div><dt>Caída desde el pico (límite 10%)</dt><dd>{percent.format(portfolio.drawdown)}</dd></div>
@@ -412,7 +387,7 @@ export function MultiAssetPanel() {
         <article className="panel">
           <div className="panel-heading">
             <h2>Distribución del capital</h2>
-            <span className={`bot-state ${status.armed ? "bot-running" : ""}`}>
+            <span className={`engine-state ${status.armed ? "bot-running" : ""}`}>
               {portfolio.halted ? "Detenido" : status.armed ? "En marcha" : "En pausa"}
             </span>
           </div>

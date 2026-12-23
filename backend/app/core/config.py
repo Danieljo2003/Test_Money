@@ -46,7 +46,17 @@ class Settings(BaseSettings):
     )
 
     # ESTRATEGIA
-    # La señal de acciones en 5 minutos no mostró ventaja después de costos.
+    # Ruptura de máximos en velas de 5 minutos: la única activa por defecto.
+    equity_breakout_enabled: bool = Field(
+        default=True,
+        validation_alias="EQUITY_BREAKOUT_ENABLED",
+    )
+    # Tendencia cripto en velas de 4 horas.
+    crypto_entries_enabled: bool = Field(
+        default=False,
+        validation_alias="CRYPTO_ENTRIES_ENABLED",
+    )
+    # La señal original de 5 minutos no mostró ventaja después de costos.
     equity_entries_enabled: bool = Field(
         default=False,
         validation_alias="EQUITY_ENTRIES_ENABLED",
@@ -80,6 +90,24 @@ class Settings(BaseSettings):
     database_url_unpooled: str = Field(
         default="",
         validation_alias="DATABASE_URL_UNPOOLED",
+    )
+
+    # Authentication and account isolation
+    neon_auth_base_url: str = Field(
+        default="",
+        validation_alias="NEON_AUTH_BASE_URL",
+    )
+    neon_auth_jwks_url: str = Field(
+        default="",
+        validation_alias="NEON_AUTH_JWKS_URL",
+    )
+    alpaca_credentials_encryption_key: str = Field(
+        default="",
+        validation_alias="ALPACA_CREDENTIALS_ENCRYPTION_KEY",
+    )
+    frontend_origins: str = Field(
+        default="http://localhost:3000,http://127.0.0.1:3000",
+        validation_alias="FRONTEND_ORIGINS",
     )
 
     # TELEGRAM
