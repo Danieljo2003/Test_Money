@@ -3,6 +3,7 @@ from datetime import datetime, timedelta, timezone
 from math import isfinite
 from typing import Any
 
+from alpaca.common.exceptions import APIError
 from alpaca.data.enums import CryptoFeed, DataFeed
 from alpaca.data.historical import CryptoHistoricalDataClient, NewsClient
 from alpaca.data.historical import StockHistoricalDataClient
@@ -71,6 +72,8 @@ class PaperAccountSnapshot:
 INITIAL_SYMBOLS = frozenset(
     {"SPY", "QQQ", "NVDA", "AMD", "MSFT", "AAPL", "AMZN", "META", "GOOGL"}
 )
+# Los añadidos solo los opera el motor multiactivo; el bot anterior no cambia.
+STOCK_SYMBOLS = INITIAL_SYMBOLS | {"JPM", "XOM", "JNJ", "WMT", "IWM", "TLT"}
 CRYPTO_SCANNER_SYMBOLS = ("BTC/USD", "ETH/USD", "SOL/USD")
 DEFAULT_CRYPTO_PRICE_INCREMENT = 0.01
 _CRYPTO_SYMBOL_ALIASES = {
@@ -178,7 +181,7 @@ class AlpacaPaperClient:
     def get_latest_trade(self, symbol: str) -> dict[str, Any]:
         self.verify_paper_environment()
         normalized_symbol = symbol.strip().upper()
-        if normalized_symbol not in INITIAL_SYMBOLS:
+        if normalized_symbol not in STOCK_SYMBOLS:
             raise ValueError(f"Símbolo no permitido: {normalized_symbol or '(vacío)'}")
         request = StockLatestTradeRequest(
             symbol_or_symbols=normalized_symbol,
@@ -254,6 +257,23 @@ class AlpacaPaperClient:
             if getattr(order, "client_order_id", None)
         ]
 
+    def get_order_by_client_id(self, client_order_id: str) -> dict[str, Any] | None:
+        """Estado y ejecución de una orden; None si Alpaca no la conoce."""
+        self.verify_paper_environment()
+        try:
+            order = self._client.get_order_by_client_id(client_order_id)
+        except Exception as exc:
+            if isinstance(exc, APIError) and exc.status_code == 404:
+                return None
+            raise AlpacaConnectionError(
+                f"No fue posible consultar la orden Paper: {type(exc).__name__}"
+            ) from exc
+        return {
+            "status": str(getattr(order.status, "value", order.status)),
+            "filled_quantity": float(order.filled_qty or 0),
+            "filled_price": float(order.filled_avg_price or 0),
+        }
+
     def submit_protected_market_order(
         self,
         *,
@@ -323,7 +343,7 @@ class AlpacaPaperClient:
         normalized_symbol = symbol.strip().upper()
         normalized_side = side.strip().lower()
         allowed_symbols = (
-            CRYPTO_SCANNER_SYMBOLS if crypto else INITIAL_SYMBOLS
+            CRYPTO_SCANNER_SYMBOLS if crypto else STOCK_SYMBOLS
         )
         if normalized_symbol not in allowed_symbols:
             raise ValueError(f"Símbolo no permitido: {normalized_symbol or '(vacío)'}")
@@ -451,7 +471,7 @@ class AlpacaPaperClient:
     ) -> dict[str, Any]:
         self.verify_paper_environment()
         normalized_symbol = symbol.strip().upper()
-        if normalized_symbol not in INITIAL_SYMBOLS:
+        if normalized_symbol not in STOCK_SYMBOLS:
             raise ValueError(
                 f"Símbolo no permitido en esta fase: {normalized_symbol or '(vacío)'}"
             )
@@ -506,7 +526,7 @@ class AlpacaPaperClient:
     def get_news(self, symbol: str, days: int = 7) -> list[dict[str, Any]]:
         self.verify_paper_environment()
         normalized_symbol = symbol.strip().upper()
-        if normalized_symbol not in INITIAL_SYMBOLS:
+        if normalized_symbol not in STOCK_SYMBOLS:
             raise ValueError(
                 f"Símbolo no permitido en esta fase: {normalized_symbol or '(vacío)'}"
             )

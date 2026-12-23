@@ -81,6 +81,26 @@ El nivel seleccionado ajusta el riesgo máximo planificado por operación hasta 
 
 El modelo ML usa solamente indicadores técnicos, volumen y precios históricos; no incorpora sentimiento/noticias. En la consulta real de SPY probada durante el desarrollo obtuvo AUC OOS `0.517` y Brier `0.227` con 238 muestras de prueba, sin evidencia de ventaja predictiva. No se guarda ni reentrena automáticamente.
 
+## Motor multiactivo
+
+`backend/app/multiasset` analiza divisas, cripto, acciones, ETF y oro cada 15 minutos con reglas fijas y verificables; no consulta un modelo de lenguaje. Arranca en pausa y solo funciona en simulación.
+
+1. Crea una clave en Twelve Data y agrégala en `backend\.env` como `TWELVE_DATA_API_KEY`.
+2. Ajusta `MULTIASSET_CAPITAL` (100000 por defecto) y, si quieres descontar impuestos, `ESTIMATED_TAX_RATE`.
+3. Reinicia el backend y usa **Analizar sin operar** o **Iniciar simulación** en el panel.
+
+- **Análisis:** el régimen se mide en velas de 1 hora y diarias. Los indicadores se calculan localmente para no gastar créditos. El stop está a 2 ATR diarios; el objetivo, a 5 ATR en tendencia o en la resistencia de 20 días en mercado lateral.
+- **Activos:** 23, incluidos AMD, META, JPM, XOM, JNJ, WMT, IWM y TLT, que solo opera este motor. Se definen en `universe.py`; cada acción o ETF gasta unos 8 créditos al día.
+- **Entrada:** 60 puntos o más, beneficio neto de al menos 2 veces el riesgo y, en tendencia, MACD a favor en velas diarias o de 1 hora.
+- **Órdenes:** acciones, ETF y cripto van a Alpaca Paper, salvo que otro bot ya los tenga en la cuenta; divisas y oro se simulan. Sin credenciales de Alpaca se simula todo. USD/COP es solo de referencia.
+- **Salidas:** el motor vigila stops y objetivos cada minuto en activos de Alpaca y cada 15 minutos en divisas y oro. La vigilancia continúa en pausa, tras la parada por caída del 10% y al reiniciar el backend. No quedan alojados en Alpaca: si el backend se apaga, no hay stop.
+- **Créditos:** se respetan 8 por minuto y 800 por día. El primer análisis tarda unos 6 minutos. Si Twelve Data rechaza la clave, el motor se pausa y muestra el error.
+- **Datos ausentes:** no hay calendario económico, así que no se evitan eventos de alto impacto. Los costos son estimaciones definidas en `universe.py`.
+- **Estado:** la cartera se guarda en `backend/data/multiasset.json`. `MULTIASSET_CAPITAL` solo se aplica al crear ese archivo.
+- **Convivencia:** no puede iniciarse junto al bot de Alpaca en el mismo backend, y no toca las posiciones de otros bots: si la cuenta ya tiene una posición u orden en un activo, Casper lo opera en su simulación interna.
+
+`GET /api/multiasset/decisions` devuelve el último ciclo en el formato JSON acordado. `GET /api/multiasset/status` agrega la cartera y el detalle; `POST .../analyze`, `.../start`, `.../pause` y `.../confirm-review` controlan el motor.
+
 ## Persistencia y migraciones
 
 Las entidades SQLAlchemy y la migración Alembic inicial cubren cuentas, activos, barras, indicadores, noticias/análisis, estrategias, señales, predicciones, riesgo, órdenes, trades, posiciones, rendimiento, backtests, logs y notificaciones. Para usar PostgreSQL/Neon, añade `DATABASE_URL` a `backend\.env` (no la compartas ni la subas a Git), con una URL `postgresql+psycopg://...`. Luego ejecuta:

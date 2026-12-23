@@ -123,7 +123,7 @@ class PaperTradingBot:
 
         def send() -> None:
             try:
-                notification_service.send_alert(title, message, channel="telegram")
+                notification_service.send_telegram(f"{title}\n\n{message}")
             except Exception as exc:
                 logger.error("No se pudo enviar el aviso: %s", type(exc).__name__)
 
@@ -737,9 +737,12 @@ class PaperTradingBot:
         self._last_order = result
         self._last_decision = f"Orden Paper enviada para {symbol}."
         self._notify(
-            "Orden Paper",
-            f"{direction.upper()} {symbol} × {int(decision['quantity'])} a ~{entry}. "
-            f"Stop {stop}, objetivo {target}.",
+            f"{'COMPRA' if direction == 'long' else 'VENTA EN CORTO'} {symbol}",
+            f"Cantidad: {int(decision['quantity'])}\n"
+            f"Precio aprox.: {entry}\n"
+            f"Stop loss: {stop}\n"
+            f"Objetivo: {target}\n"
+            "Estado: orden enviada a Alpaca Paper",
         )
         positions.append(
             {
@@ -1020,7 +1023,12 @@ class PaperTradingBot:
         )
         self._last_order = result
         self._last_decision = f"Salida Paper enviada para {symbol}: {reason}."
-        self._notify("Venta Paper", f"{symbol} × {quantity}. Motivo: {reason}.")
+        self._notify(
+            f"CIERRE {symbol}",
+            f"Cantidad: {quantity}\n"
+            f"Motivo: {reason}\n"
+            "Estado: orden enviada a Alpaca Paper",
+        )
 
     def _crypto_spec(self, symbol: str) -> dict[str, Any]:
         return self._crypto_asset_specs.get(symbol, {})
@@ -1451,8 +1459,12 @@ class PaperTradingBot:
         self._last_order = result
         self._last_decision = f"Orden Paper enviada para {symbol}."
         self._notify(
-            "Compra Paper",
-            f"{symbol} × {quantity} a ~{entry}. Stop {stop:.2f}.",
+            f"COMPRA {symbol}",
+            f"Cantidad: {quantity}\n"
+            f"Precio aprox.: {entry}\n"
+            f"Stop loss: {stop:.2f}\n"
+            "Objetivo: sin objetivo fijo; sale al cambiar la tendencia\n"
+            "Estado: orden enviada a Alpaca Paper",
         )
         positions.append(
             {

@@ -8,6 +8,7 @@ import {
   useSyncExternalStore,
 } from "react";
 import { MarketChart } from "@/components/market-chart";
+import { MultiAssetPanel } from "@/components/multiasset-panel";
 
 const apiBase =
   process.env.NEXT_PUBLIC_API_BASE_URL ?? "http://127.0.0.1:8000";
@@ -425,63 +426,62 @@ export default function Home() {
     <main className="dashboard-shell">
       <aside className="sidebar">
         <div className="brand">
-          <div className="brand-mark">A</div>
-          <div>
-            <strong>ALPHA DESK</strong>
-            <span>TRADING SYSTEM</span>
-          </div>
+          <strong>Alpha Desk</strong>
+          <span>Operaciones simuladas</span>
         </div>
-        <div className="side-label">PLATAFORMA</div>
-        <nav className="side-nav">
-          <a className="nav-item active" href="#overview">◫ <span>Resumen</span></a>
-          <a className="nav-item" href="#market">⌁ <span>Mercado</span></a>
-          <a className="nav-item" href="#crypto">◈ <span>Cripto</span></a>
-          <a className="nav-item" href="#positions">▤ <span>Posiciones</span></a>
-          <a className="nav-item" href="#research">⌕ <span>Análisis</span></a>
+        <nav className="side-nav" aria-label="Secciones">
+          <a className="nav-item" href="#dinero">Mi dinero</a>
+          <a className="nav-item" href="#multiactivo">Motor multiactivo</a>
+          <a className="nav-item" href="#decisiones">Decisiones</a>
+          <a className="nav-item" href="#cartera">Cartera</a>
+          <a className="nav-item" href="#overview">Cuenta Alpaca</a>
+          <a className="nav-item" href="#market">Mercado</a>
+          <a className="nav-item" href="#crypto">Cripto</a>
+          <a className="nav-item" href="#positions">Posiciones</a>
+          <a className="nav-item" href="#research">Investigación</a>
         </nav>
         <div className="sidebar-bottom">
-          <span className="live-dot" />
-          <span>Conector Paper</span>
-          <strong>{account?.status ?? "—"}</strong>
+          Alpaca Paper
+          <strong>{account ? `Conectada (${account.status})` : "Sin conexión"}</strong>
         </div>
       </aside>
 
       <section className="workspace">
         <header className="topbar">
           <div>
-            <div className="eyebrow">ENTORNO DE SIMULACIÓN</div>
             <h1>Panel de control</h1>
+            <p>Todo se ejecuta en simulación, sin dinero real.</p>
           </div>
-          <div className="topbar-actions">
-            <span className="paper-pill"><span /> PAPER TRADING</span>
-            <button className="icon-button" onClick={() => void refresh()} aria-label="Actualizar">
-              ↻
-            </button>
-            <div className="avatar">AD</div>
-          </div>
+          <button className="secondary-button" onClick={() => void refresh()}>Actualizar</button>
         </header>
 
         {error && <div className="error-banner" role="alert">{error}</div>}
 
         <div className="content">
+          <MultiAssetPanel />
+
+          <div className="section-title">
+            <h2>Cuenta y bot de Alpaca</h2>
+            <p>El bot anterior sigue disponible. No puede operar al mismo tiempo que el motor multiactivo.</p>
+          </div>
           <section className="summary-grid" id="overview">
             <article className="metric-card">
-              <div className="metric-label">EQUITY DE CUENTA <span>ⓘ</span></div>
+              <div className="metric-label">Patrimonio</div>
               <strong>{account ? money(account.equity) : "Cargando…"}</strong>
               <small>Capital total · {account?.currency ?? "USD"}</small>
             </article>
             <article className="metric-card">
-              <div className="metric-label">EFECTIVO DISPONIBLE <span>◉</span></div>
+              <div className="metric-label">Efectivo disponible</div>
               <strong>{account ? money(account.cash) : "Cargando…"}</strong>
-              <small>Cash de la cuenta Paper</small>
+              <small>En la cuenta Paper</small>
             </article>
             <article className="metric-card">
-              <div className="metric-label">PODER DE COMPRA <span>↗</span></div>
+              <div className="metric-label">Poder de compra</div>
               <strong>{account ? money(account.buying_power) : "Cargando…"}</strong>
               <small>Informado por Alpaca</small>
             </article>
             <article className="metric-card status-card">
-              <div className="metric-label">SISTEMA <span className="live-dot" /></div>
+              <div className="metric-label">Conexión</div>
               <strong>{account ? "Conectado" : "Verificando"}</strong>
               <small>{updatedAt ? `Actualizado ${updatedAt.toLocaleTimeString("es")}` : "Estado Paper"}</small>
             </article>
@@ -490,11 +490,11 @@ export default function Home() {
           <section className="panel bot-control-panel" aria-labelledby="bot-control-title">
             <div className="panel-heading">
               <div>
-                <div className="eyebrow">EJECUCIÓN AUTOMÁTICA · SOLO ALPACA PAPER</div>
+                <div className="eyebrow">Solo opera en Alpaca Paper</div>
                 <h2 id="bot-control-title">Control del bot</h2>
               </div>
               <span className={`bot-state ${displayedBotStatus?.armed ? "bot-running" : ""}`}>
-                {displayedBotStatus?.armed ? "ARMADO" : displayedBotStatus?.emergency_stop ? "BLOQUEADO" : "PAUSADO"}
+                {displayedBotStatus?.armed ? "En marcha" : displayedBotStatus?.emergency_stop ? "Bloqueado" : "En pausa"}
               </span>
             </div>
             <p className="bot-decision">
@@ -618,7 +618,9 @@ export default function Home() {
             {notificationHint && (
               <small className="disclaimer">{notificationHint}</small>
             )}
-            <small className="disclaimer">
+            <details className="disclaimer">
+              <summary>Alcance y límites del bot</summary>
+              <p>
               El bot solo usa señales técnicas y noticias recientes de Alpaca News como filtro.
               No consulta todas las fuentes ni predice rentabilidad. Riesgo máximo, pérdidas
               diarias/semanales y límites de posiciones no cambian con el nivel. Los avisos del
@@ -628,14 +630,15 @@ export default function Home() {
               stop-limit en Alpaca, que puede no ejecutarse en una caída brusca. Si el backend se
               detiene, no se revisa la salida por cambio de tendencia.
               No integra opciones ni futuros.
-            </small>
+              </p>
+            </details>
           </section>
 
           <section className="main-grid">
             <article className="panel chart-panel" id="market">
               <div className="panel-heading">
                 <div>
-                  <div className="eyebrow">MERCADO · VELAS DIARIAS</div>
+                  <div className="eyebrow">Velas diarias</div>
                   <h2>{symbol} <span className="feed-badge">IEX</span></h2>
                 </div>
                 <select
@@ -652,7 +655,7 @@ export default function Home() {
             </article>
 
             <article className="panel signal-panel">
-              <div className="eyebrow">MOTOR DE ANÁLISIS</div>
+              <div className="eyebrow">Tendencia y momento</div>
               <h2>Señal técnica</h2>
               <div className={`signal-state ${signal?.direction === "none" ? "neutral" : ""}`}>
                 <span>{signal?.direction === "none" ? "—" : signal?.direction.toUpperCase() ?? "…"}</span>
@@ -669,7 +672,7 @@ export default function Home() {
           <section className="panel crypto-panel" id="crypto">
             <div className="panel-heading">
               <div>
-                <div className="eyebrow">CRIPTO · ESCÁNER TÉCNICO · EJECUCIÓN PAPER AL ARMAR</div>
+                <div className="eyebrow">Tendencia en velas de 4 horas</div>
                 <h2>Mercado cripto Paper</h2>
               </div>
               <button
@@ -700,9 +703,9 @@ export default function Home() {
                       </div>
                       <span className={`crypto-direction ${entry.direction}`}>
                         {entry.direction === "none"
-                          ? "SIN SEÑAL"
+                          ? "Sin señal"
                           : entry.direction === "exit"
-                            ? "BAJISTA"
+                            ? "Bajista"
                             : entry.direction.toUpperCase()}
                       </span>
                     </div>
@@ -747,7 +750,7 @@ export default function Home() {
 
           <section className="panel positions-panel" id="positions">
             <div className="panel-heading">
-              <div><div className="eyebrow">CUENTA PAPER</div><h2>Posiciones abiertas</h2></div>
+              <div><div className="eyebrow">Cuenta Alpaca Paper</div><h2>Posiciones abiertas</h2></div>
               <span className="count-badge">{positions.length} posiciones</span>
             </div>
             {positions.length === 0 ? (
@@ -755,7 +758,7 @@ export default function Home() {
             ) : (
               <div className="table-scroll">
                 <table>
-                  <thead><tr><th>ACTIVO</th><th>DIRECCIÓN</th><th>CANTIDAD</th><th>ENTRADA PROM.</th><th>VALOR</th><th>P/L NO REALIZADO</th></tr></thead>
+                  <thead><tr><th>Activo</th><th>Dirección</th><th>Cantidad</th><th>Entrada promedio</th><th>Valor</th><th>Resultado no realizado</th></tr></thead>
                   <tbody>{positions.map((position) => (
                     <tr key={position.symbol}>
                       <td><strong>{position.symbol}</strong></td>
@@ -776,7 +779,7 @@ export default function Home() {
           <section className="research-grid" id="research">
             <article className="panel research-panel">
               <div className="panel-heading">
-                <div><div className="eyebrow">ALPACA NEWS</div><h2>Noticias y sentimiento</h2></div>
+                <div><div className="eyebrow">Alpaca News</div><h2>Noticias y sentimiento</h2></div>
                 <button className="secondary-button" disabled={busy !== ""} onClick={() => void loadNews()}>
                   {busy === "news" ? "Cargando…" : "Consultar"}
                 </button>
@@ -794,7 +797,7 @@ export default function Home() {
 
             <article className="panel research-panel">
               <div className="panel-heading">
-                <div><div className="eyebrow">EVALUACIÓN HISTÓRICA</div><h2>Backtest fuera de muestra</h2></div>
+                <div><div className="eyebrow">Evaluación histórica</div><h2>Backtest fuera de muestra</h2></div>
                 <button className="secondary-button" disabled={busy !== ""} onClick={() => void runBacktest()}>
                   {busy === "backtest" ? "Ejecutando…" : "Ejecutar"}
                 </button>
@@ -811,7 +814,7 @@ export default function Home() {
 
             <article className="panel research-panel model-panel">
               <div className="panel-heading">
-                <div><div className="eyebrow">SCIKIT-LEARN · EXPERIMENTAL</div><h2>Modelo calibrado</h2></div>
+                <div><div className="eyebrow">Experimental</div><h2>Modelo calibrado</h2></div>
                 <button className="secondary-button" disabled={busy !== ""} onClick={() => void evaluateModel()}>
                   {busy === "model" ? "Evaluando…" : "Evaluar"}
                 </button>
@@ -828,8 +831,8 @@ export default function Home() {
           </section>
 
           <footer className="footer-note">
-            <span><span className="live-dot" /> Conectado a {account?.trading_endpoint ?? "Alpaca Paper"}</span>
-            <strong>{displayedBotStatus?.armed ? "BOT ARMADO · PAPER" : "BOT PAUSADO · PAPER"}</strong>
+            <span>Conectado a {account?.trading_endpoint ?? "Alpaca Paper"}</span>
+            <strong>{displayedBotStatus?.armed ? "Bot de Alpaca en marcha" : "Bot de Alpaca en pausa"}</strong>
           </footer>
         </div>
       </section>

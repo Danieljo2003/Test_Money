@@ -1,5 +1,9 @@
+import logging
 import secrets
+import threading
+from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 from typing import Literal
 from fastapi import FastAPI, HTTPException, Query
 from fastapi.middleware.cors import CORSMiddleware
@@ -29,6 +33,9 @@ from app.brokers.alpaca.paper_trading import PaperBotError, PaperTradingBot
 from app.core.config import Settings
 from app.database.repository import save_backtest, save_news_articles
 from app.news.sentiment import analyze_news_article, deduplicate_articles
+from app.multiasset.engine import MultiAssetEngine, MultiAssetError
+from app.multiasset.portfolio import Portfolio
+from app.multiasset.twelve_data import TwelveDataClient
 from app.ml.predictor import train_calibrated_walk_forward_model
 from app.strategies.crypto_trend import (
     CRYPTO_HISTORY_DAYS,
@@ -38,12 +45,30 @@ from app.strategies.crypto_trend import (
 )
 from app.strategies.trend_momentum import generate_trend_momentum_signal
 
+logger = logging.getLogger(__name__)
+
+
+@asynccontextmanager
+async def lifespan(_: FastAPI):
+    try:
+        if (MULTIASSET_DATA / "multiasset.json").exists():
+            get_multiasset().guard_open_positions()
+    except Exception:
+        # El resto de la API debe arrancar para poder revisar el problema.
+        logger.exception("No se pudo retomar la vigilancia de posiciones")
+    yield
+
+
 app = FastAPI(
+    lifespan=lifespan,
     title="AI Trading Bot",
     description="Plataforma de trading algorítmico exclusivamente Paper Trading",
     version="0.1.0",
 )
 _paper_bot: PaperTradingBot | None = None
+_multiasset: MultiAssetEngine | None = None
+_multiasset_lock = threading.Lock()
+MULTIASSET_DATA = Path(__file__).resolve().parents[1] / "data"
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["http://localhost:3000", "http://127.0.0.1:3000"],
@@ -57,6 +82,9 @@ class StartBotRequest(BaseModel):
 class ResetEmergencyStopRequest(BaseModel):
     confirmation: Literal["RESET_EMERGENCY_STOP"]
 
+class ReviewRequest(BaseModel):
+    confirmation: Literal["REVIEWED"]
+
 class AggressionLevelRequest(BaseModel):
     aggression_level: int = Field(ge=1, le=6)
 
@@ -67,6 +95,37 @@ def get_paper_bot() -> PaperTradingBot:
         client = AlpacaPaperClient(settings)
         _paper_bot = PaperTradingBot(settings, client)
     return _paper_bot
+
+
+def notify_telegram(message: str) -> None:
+    """En otro hilo: un Telegram lento no debe retrasar las operaciones."""
+    threading.Thread(
+        target=notification_service.send_telegram, args=(message,), daemon=True
+    ).start()
+
+
+def get_multiasset() -> MultiAssetEngine:
+    global _multiasset
+    with _multiasset_lock:
+        if _multiasset is None:
+            settings = Settings()
+            _multiasset = MultiAssetEngine(
+                Portfolio(
+                    MULTIASSET_DATA / "multiasset.json",
+                    settings.multiasset_capital,
+                    settings.estimated_tax_rate,
+                ),
+                TwelveDataClient(
+                    settings.twelve_data_api_key,
+                    MULTIASSET_DATA / "twelve_data_usage.json",
+                ),
+                AlpacaPaperClient(settings) if settings.has_credentials() else None,
+                notify=(
+                    notify_telegram if settings.has_telegram_credentials()
+                    else lambda message: None
+                ),
+            )
+        return _multiasset
 
 
 def bot_http_error(exc: Exception) -> HTTPException:
@@ -90,6 +149,8 @@ def get_bot_status() -> dict:
 
 @app.post("/api/bot/start")
 async def start_bot(request: StartBotRequest) -> dict:
+    if _multiasset is not None and _multiasset.armed:
+        raise HTTPException(409, "Pausa primero el motor multiactivo.")
     try:
         return await get_paper_bot().start()
     except (AlpacaConnectionError, PaperBotError, ValueError, SQLAlchemyError) as exc:
@@ -124,6 +185,50 @@ async def set_bot_aggression(request: AggressionLevelRequest) -> dict:
         )
     except (AlpacaConnectionError, PaperBotError, ValueError, SQLAlchemyError) as exc:
         raise bot_http_error(exc) from exc
+
+@app.get("/api/multiasset/status")
+def get_multiasset_status() -> dict:
+    return get_multiasset().status()
+
+@app.get("/api/multiasset/decisions")
+def get_multiasset_decisions() -> dict:
+    """Último ciclo en el formato JSON de la especificación."""
+    return get_multiasset().report()
+
+@app.post("/api/multiasset/start")
+def start_multiasset(request: StartBotRequest) -> dict:
+    # Ambos motores comparten la cuenta Paper: nunca operan a la vez.
+    if _paper_bot is not None and _paper_bot.status()["armed"]:
+        raise HTTPException(409, "Pausa primero el bot de Alpaca.")
+    engine = get_multiasset()
+    try:
+        engine.start()
+    except MultiAssetError as exc:
+        raise HTTPException(409, str(exc)) from exc
+    return engine.status()
+
+@app.post("/api/multiasset/pause")
+def pause_multiasset() -> dict:
+    get_multiasset().pause()
+    return get_multiasset().status()
+
+@app.post("/api/multiasset/analyze")
+def analyze_multiasset() -> dict:
+    engine = get_multiasset()
+    try:
+        engine.analyze_in_background()
+    except MultiAssetError as exc:
+        raise HTTPException(409, str(exc)) from exc
+    return engine.status()
+
+@app.post("/api/multiasset/confirm-review")
+def confirm_multiasset_review(request: ReviewRequest) -> dict:
+    engine = get_multiasset()
+    try:
+        engine.resume_after_review()
+    except MultiAssetError as exc:
+        raise HTTPException(409, str(exc)) from exc
+    return engine.status()
 
 @app.get("/api/account")
 def get_account() -> dict:

@@ -30,24 +30,24 @@ export function MarketChart({ symbol }: { symbol: string }) {
       width: element.clientWidth,
       height: 330,
       layout: {
-        background: { type: ColorType.Solid, color: "#10141d" },
-        textColor: "#8993a5",
+        background: { type: ColorType.Solid, color: "#1a2028" },
+        textColor: "#9aa7b6",
         attributionLogo: false,
       },
       grid: {
-        vertLines: { color: "#1d2430" },
-        horzLines: { color: "#1d2430" },
+        vertLines: { color: "#2e3743" },
+        horzLines: { color: "#2e3743" },
       },
-      rightPriceScale: { borderColor: "#293140" },
-      timeScale: { borderColor: "#293140", timeVisible: true },
-      crosshair: { vertLine: { color: "#5c687d" }, horzLine: { color: "#5c687d" } },
+      rightPriceScale: { borderColor: "#2e3743" },
+      timeScale: { borderColor: "#2e3743", timeVisible: true },
+      crosshair: { vertLine: { color: "#9aa7b6" }, horzLine: { color: "#9aa7b6" } },
     });
     const series = chart.addSeries(CandlestickSeries, {
-      upColor: "#3dd6a2",
-      downColor: "#ff6b78",
+      upColor: "#35bd86",
+      downColor: "#f07f80",
       borderVisible: false,
-      wickUpColor: "#3dd6a2",
-      wickDownColor: "#ff6b78",
+      wickUpColor: "#35bd86",
+      wickDownColor: "#f07f80",
     });
     const resizeObserver = new ResizeObserver(() => {
       chart.applyOptions({ width: element.clientWidth });

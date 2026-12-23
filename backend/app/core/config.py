@@ -1,5 +1,5 @@
 from pathlib import Path
-from pydantic import Field, field_validator
+from pydantic import AliasChoices, Field, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 PAPER_API_BASE_URL = "https://paper-api.alpaca.markets"
@@ -16,19 +16,23 @@ class Settings(BaseSettings):
             Path(__file__).resolve().parents[2] / ".env",
             Path(__file__).resolve().parents[3] / ".env.local",
         ],
-        env_file_encoding="utf-8",
+        # utf-8-sig tolera el BOM que agregan algunos editores de Windows;
+        # sin él se perdía la primera variable del archivo.
+        env_file_encoding="utf-8-sig",
         extra="ignore",
     )
 
     # ALPACA
     alpaca_api_key: str = Field(
         default="",
-        validation_alias="ALPACA_API_KEY",
+        validation_alias=AliasChoices("ALPACA_API_KEY", "APCA_API_KEY_ID"),
     )
 
     alpaca_secret_key: str = Field(
         default="",
-        validation_alias="ALPACA_SECRET_KEY",
+        validation_alias=AliasChoices(
+            "ALPACA_SECRET_KEY", "APCA_API_SECRET_KEY"
+        ),
     )
 
     apca_api_base_url: str = Field(
@@ -48,6 +52,25 @@ class Settings(BaseSettings):
         validation_alias="EQUITY_ENTRIES_ENABLED",
     )
 
+    # MOTOR MULTIACTIVO
+    twelve_data_api_key: str = Field(
+        default="",
+        validation_alias="TWELVE_DATA_API_KEY",
+    )
+
+    multiasset_capital: float = Field(
+        default=100_000,
+        gt=0,
+        validation_alias="MULTIASSET_CAPITAL",
+    )
+
+    estimated_tax_rate: float = Field(
+        default=0,
+        ge=0,
+        lt=1,
+        validation_alias="ESTIMATED_TAX_RATE",
+    )
+
     # DATABASE
     database_url: str = Field(
         default="",
@@ -60,6 +83,12 @@ class Settings(BaseSettings):
     )
 
     # TELEGRAM
+    # Distingue este bot de otros que escriben en el mismo chat.
+    bot_name: str = Field(
+        default="Casper",
+        validation_alias="BOT_NAME",
+    )
+
     telegram_bot_token: str = Field(
         default="",
         validation_alias="TELEGRAM_BOT_TOKEN",

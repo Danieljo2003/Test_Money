@@ -44,6 +44,8 @@ class TelegramService:
             logger.error("El mensaje de Telegram está vacío.")
             return False
 
+        message = f"👻 {settings.bot_name} | {message}"
+
         try:
             target = self._get_chat_id(chat_id)
 
