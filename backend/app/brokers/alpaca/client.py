@@ -274,6 +274,37 @@ class AlpacaPaperClient:
             "filled_price": float(order.filled_avg_price or 0),
         }
 
+    def get_filled_orders(self, days: int = 30) -> list[dict[str, Any]]:
+        """Compras y ventas ejecutadas, para el panel."""
+        self.verify_paper_environment()
+        if not 1 <= days <= 90:
+            raise ValueError("days debe estar entre 1 y 90")
+        request = GetOrdersRequest(
+            status=QueryOrderStatus.CLOSED,
+            after=datetime.now(timezone.utc) - timedelta(days=days),
+            limit=500,
+        )
+        try:
+            orders = self._client.get_orders(request)
+        except Exception as exc:
+            raise AlpacaConnectionError(
+                f"No fue posible consultar operaciones Paper: {type(exc).__name__}"
+            ) from exc
+        return [
+            {
+                "id": str(order.id),
+                "symbol": normalize_symbol(str(order.symbol)),
+                "side": str(getattr(order.side, "value", order.side)),
+                "quantity": float(order.filled_qty),
+                "price": float(order.filled_avg_price),
+                "filled_at": order.filled_at.isoformat(),
+                "client_order_id": str(order.client_order_id),
+                "order_type": str(getattr(order.type, "value", order.type)),
+            }
+            for order in orders
+            if order.filled_at and order.filled_avg_price and order.filled_qty
+        ]
+
     def submit_protected_market_order(
         self,
         *,

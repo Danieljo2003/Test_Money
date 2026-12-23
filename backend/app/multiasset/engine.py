@@ -37,6 +37,10 @@ ROTATION_ADVANTAGE = 20
 # Evita gastar créditos cada minuto si falla el precio de una divisa.
 GUARD_RETRY = timedelta(minutes=5)
 UNCONFIRMED_AFTER = timedelta(minutes=10)
+# Alpaca puede tardar en listar una posición recién abierta.
+SETTLING = timedelta(minutes=2)
+# Alpaca descuenta en el activo la comisión cripto: ese faltante no es una venta.
+QUANTITY_TOLERANCE = 0.01
 FINAL_STATUSES = {"filled", "canceled", "expired", "rejected"}
 
 
@@ -156,6 +160,10 @@ class MultiAssetEngine:
         }
         self._details: list[dict[str, Any]] = []
         self._last_error: str | None = None
+        # Hasta confirmar la cuenta no se opera: la cartera podría ser de otra.
+        self._account_ready = alpaca is None
+        self._account_error: str | None = None
+        self._other_accounts: list[dict[str, Any]] = []
 
     # Control -----------------------------------------------------------------
 
@@ -171,6 +179,10 @@ class MultiAssetEngine:
         if self.armed:
             return
         self._require_key()
+        if not self._account_ready:
+            with self._cycle_lock:
+                if not self._ensure_account([]):
+                    raise MultiAssetError(self._account_error)
         if self.portfolio.data["halted"]:
             raise MultiAssetError("Detenido por caída del 10%; requiere revisión humana.")
         if self.portfolio.data["started_at"] is None:
@@ -186,8 +198,8 @@ class MultiAssetEngine:
         self._armed.clear()
 
     def guard_open_positions(self) -> None:
-        """Tras un reinicio retoma la vigilancia sin volver a comprar."""
-        if self.portfolio.positions or self.portfolio.pending:
+        """Tras un reinicio identifica la cuenta y retoma la vigilancia, sin comprar."""
+        if self._alpaca or self.portfolio.positions or self.portfolio.pending:
             self._run_loop()
 
     def _run_loop(self) -> None:
@@ -245,14 +257,96 @@ class MultiAssetEngine:
             self._next_cycle = self._now() + timedelta(seconds=CYCLE_SECONDS)
             self._safe_cycle(True)
 
+    # Cuenta ------------------------------------------------------------------
+
+    def _ensure_account(self, alerts: list[str]) -> bool:
+        """Una vez por arranque: usa la cartera de la cuenta conectada."""
+        if self._account_ready:
+            return True
+        try:
+            account = self._alpaca.get_account_snapshot().account_number
+            held = {p["symbol"]: p["quantity"] for p in self._alpaca.get_positions()}
+        except (AlpacaConnectionError, ValueError) as exc:
+            self._account_error = (
+                f"No se pudo identificar la cuenta de Alpaca; se reintenta cada minuto. {exc}"
+            )
+            return False
+        changed = self.portfolio.use_account(account, held)
+        self._account_ready, self._account_error = True, None
+        self._other_accounts = self.portfolio.other_accounts()
+        if changed:
+            text = f"Cuenta de Alpaca distinta: ahora se usa la cartera de {account}."
+            alerts.append(text)
+            self._notify(f"CAMBIO DE CUENTA\n\n{text}")
+        self._reconcile(alerts)
+        self._sync_positions(alerts)
+        return True
+
+    def _sync_positions(self, alerts: list[str]) -> None:
+        """Registra como cerrado lo que ya no está en Alpaca."""
+        now = self._now()
+        busy = {order["symbol"] for order in self.portfolio.pending.values()}
+        ours = {
+            symbol: position
+            for symbol, position in self.portfolio.positions.items()
+            if position.get("on_alpaca") and symbol not in busy
+            and now - datetime.fromisoformat(position["opened_at"]) >= SETTLING
+        }
+        if not ours or self._alpaca is None:
+            return
+        try:
+            held = {p["symbol"]: p["quantity"] for p in self._alpaca.get_positions()}
+            missing = {}
+            for symbol, position in ours.items():
+                quantity = position["quantity"] - max(held.get(symbol, 0.0), 0.0)
+                if quantity > position["quantity"] * QUANTITY_TOLERANCE:
+                    missing[symbol] = quantity
+            sales = self._sales_since(ours, missing, now) if missing else {}
+        except AlpacaConnectionError as exc:
+            alerts.append(f"No se pudo comparar la cartera con Alpaca: {exc}")
+            return
+        for symbol, quantity in missing.items():
+            price, reason = sales.get(symbol), "Se vendió fuera de Casper."
+            if price is None:
+                price = ours[symbol]["last_price"]
+                reason = "Ya no está en Alpaca; resultado estimado con el último precio."
+            trade = self.portfolio.close(symbol, price, reason, now, quantity)
+            alerts.append(f"{symbol}: {reason}")
+            self.portfolio.save()
+            self._notify_close(trade)
+
+    def _sales_since(self, ours, missing, now) -> dict[str, float]:
+        """Precio medio de venta de cada activo desde que Casper lo compró."""
+        opened = {s: datetime.fromisoformat(ours[s]["opened_at"]) for s in missing}
+        days = min(90, (now - min(opened.values())).days + 1)
+        totals: dict[str, tuple[float, float]] = {}
+        for order in self._alpaca.get_filled_orders(days=days):
+            symbol = order["symbol"]
+            if (
+                symbol in opened and order["side"] == "sell"
+                and datetime.fromisoformat(order["filled_at"]) >= opened[symbol]
+            ):
+                quantity, value = totals.get(symbol, (0.0, 0.0))
+                totals[symbol] = (
+                    quantity + order["quantity"],
+                    value + order["quantity"] * order["price"],
+                )
+        return {symbol: value / quantity for symbol, (quantity, value) in totals.items()}
+
     # Ciclo -------------------------------------------------------------------
 
     def protect(self) -> None:
         """Vigila stops y objetivos, también en pausa o tras la caída máxima."""
-        if not self.portfolio.positions and not self.portfolio.pending:
+        if (
+            self._account_ready
+            and not self.portfolio.positions
+            and not self.portfolio.pending
+        ):
             return
         with self._cycle_lock:
             alerts: list[str] = []
+            if not self._ensure_account(alerts):
+                return
             self._reconcile(alerts)
             now = self._now()
             equity_open = self._data.equity_open()
@@ -293,8 +387,11 @@ class MultiAssetEngine:
     def _cycle(self, execute: bool) -> dict[str, Any]:
         now, book = self._now(), self.portfolio
         alerts = ["Sin calendario económico: no se filtran eventos de alto impacto."]
+        if not self._ensure_account(alerts) and execute:
+            raise MultiAssetError(self._account_error)
         if execute:
             self._reconcile(alerts)
+            self._sync_positions(alerts)
         equity_open = self._data.equity_open()
         evaluations: dict[str, Evaluation] = {}
         waiting: dict[str, str] = {}
@@ -676,7 +773,10 @@ class MultiAssetEngine:
             "alpaca_connected": self._alpaca is not None,
             "credits_used": self._twelve.credits_used_today(),
             "credits_limit": 800,
-            "last_error": self._last_error,
+            "account": self.portfolio.data.get("account") if self._account_ready else None,
+            "account_ready": self._account_ready,
+            "other_accounts": self._other_accounts,
+            "last_error": self._account_error or self._last_error,
             "buy_score": BUY_SCORE,
             "last_cycle": self._report["fecha"],
             "alerts": self._report["alertas"],

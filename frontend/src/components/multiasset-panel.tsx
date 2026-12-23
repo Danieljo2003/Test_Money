@@ -32,6 +32,9 @@ type Status = {
   data_configured: boolean;
   key_rejected: boolean;
   alpaca_connected: boolean;
+  account: string | null;
+  account_ready: boolean;
+  other_accounts: { account: string | null; symbols: string[] }[];
   credits_used: number;
   credits_limit: number;
   last_error: string | null;
@@ -220,13 +223,18 @@ function signed(value: number) {
   return `${cents > 0 ? "+" : ""}${money.format(cents)}`;
 }
 
-function MoneySummary({ portfolio }: { portfolio: Status["portfolio"] }) {
+function MoneySummary({ status }: { status: Status }) {
+  const { portfolio } = status;
   const { invested, open_pnl, closed_pnl, groups } = portfolio.money;
   const gained = open_pnl + closed_pnl;
   return (
     <section className="panel" id="dinero">
       <h2>Mi dinero</h2>
-      <span className="eyebrow">Dinero simulado de Casper</span>
+      <span className="eyebrow">
+        {status.account
+          ? `Dinero simulado de Casper en la cuenta de Alpaca ${status.account}`
+          : "Dinero simulado de Casper"}
+      </span>
       <dl className="money-figures">
         <div>
           <dt>Invertido ahora</dt>
@@ -356,7 +364,13 @@ export function MultiAssetPanel() {
 
   return (
     <>
-      <MoneySummary portfolio={portfolio} />
+      <MoneySummary status={status} />
+      {status.other_accounts.map(({ account, symbols }) => (
+        <div className="notice warning" role="status" key={account ?? "anterior"}>
+          {account ? `La cuenta de Alpaca ${account}` : "La cuenta de Alpaca anterior"} quedó con
+          posiciones registradas: {symbols.join(", ")}. Casper no las vigila mientras esté conectada otra cuenta.
+        </div>
+      ))}
 
       <section className="portfolio-grid" id="multiactivo">
         <article className="panel">
@@ -439,6 +453,7 @@ export function MultiAssetPanel() {
           )}
           <small className="disclaimer">
             Datos: {status.credits_used} de {status.credits_limit} créditos de Twelve Data usados hoy.
+            {status.alpaca_connected && !status.account_ready && " Identificando la cuenta de Alpaca…"}
             {!status.alpaca_connected && " Alpaca no está conectado: todas las órdenes se simulan aquí."}
           </small>
         </article>

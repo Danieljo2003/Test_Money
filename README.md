@@ -96,7 +96,8 @@ El modelo ML usa solamente indicadores técnicos, volumen y precios históricos;
 - **Salidas:** el motor vigila stops y objetivos cada minuto en activos de Alpaca y cada 15 minutos en divisas y oro. La vigilancia continúa en pausa, tras la parada por caída del 10% y al reiniciar el backend. No quedan alojados en Alpaca: si el backend se apaga, no hay stop.
 - **Créditos:** se respetan 8 por minuto y 800 por día. El primer análisis tarda unos 6 minutos. Si Twelve Data rechaza la clave, el motor se pausa y muestra el error.
 - **Datos ausentes:** no hay calendario económico, así que no se evitan eventos de alto impacto. Los costos son estimaciones definidas en `universe.py`.
-- **Estado:** la cartera se guarda en `backend/data/multiasset.json`. `MULTIASSET_CAPITAL` solo se aplica al crear ese archivo.
+- **Estado:** la cartera activa se guarda en `backend/data/multiasset.json`. `MULTIASSET_CAPITAL` solo se aplica al crear la cartera de una cuenta.
+- **Cambio de cuenta:** cada cuenta de Alpaca tiene su cartera. Al arrancar, el motor identifica la cuenta conectada, guarda la anterior en `multiasset-<cuenta>.json` y carga la que corresponde. Después registra como cerrado lo que ya no esté en Alpaca. Las posiciones de una cuenta desconectada no se vigilan. Mientras no pueda identificar la cuenta, no opera.
 - **Convivencia:** no puede iniciarse junto al bot de Alpaca en el mismo backend, y no toca las posiciones de otros bots: si la cuenta ya tiene una posición u orden en un activo, Casper lo opera en su simulación interna.
 
 `GET /api/multiasset/decisions` devuelve el último ciclo en el formato JSON acordado. `GET /api/multiasset/status` agrega la cartera y el detalle; `POST .../analyze`, `.../start`, `.../pause` y `.../confirm-review` controlan el motor.

@@ -1,13 +1,14 @@
 import json
 import threading
 from datetime import datetime, timedelta, timezone
+from types import SimpleNamespace
 
 import numpy as np
 import pytest
 
 from app.brokers.alpaca.client import AlpacaConnectionError
 from app.multiasset.analysis import evaluate, weighted_score
-from app.multiasset.engine import MultiAssetEngine
+from app.multiasset.engine import MultiAssetEngine, MultiAssetError
 from app.multiasset.portfolio import Portfolio
 from app.multiasset.twelve_data import (
     InvalidKeyError,
@@ -66,6 +67,15 @@ class FakeAlpaca:
     def __init__(self):
         self.orders, self.submitted, self.held = {}, [], []
         self.fail_submit = False
+        self.account, self.fills = "CUENTA1", []
+
+    def get_account_snapshot(self):
+        if self.account is None:
+            raise AlpacaConnectionError("sin conexión")
+        return SimpleNamespace(account_number=self.account)
+
+    def get_filled_orders(self, days):
+        return self.fills
 
     def get_market_clock(self):
         return {"is_open": True}
@@ -513,3 +523,97 @@ def test_new_assets_are_accepted_only_by_this_engine():
     stocks = {a.symbol for a in UNIVERSE.values() if a.kind in {"accion", "etf"}}
     assert stocks <= STOCK_SYMBOLS
     assert "JPM" not in INITIAL_SYMBOLS
+
+
+def add_alpaca_position(engine, symbol="AAPL"):
+    engine.portfolio.open(
+        symbol, 10, 100, 90, 130, "tendencia", NOW - timedelta(days=1)
+    )
+    engine.portfolio.positions[symbol]["on_alpaca"] = True
+    engine.portfolio.save()
+
+
+def test_each_account_keeps_its_own_portfolio(tmp_path):
+    first = FakeAlpaca()
+    first.held = [{"symbol": "AAPL", "quantity": 10}]
+    engine = engine_for(tmp_path, {}, first)
+    add_alpaca_position(engine)
+    engine.protect()
+    assert engine.status()["account"] == "CUENTA1"
+    assert engine.portfolio.positions
+
+    second = FakeAlpaca()
+    second.account = "CUENTA2"
+    engine = engine_for(tmp_path, {}, second)
+    engine.protect()
+    status = engine.status()
+    assert status["account"] == "CUENTA2"
+    assert status["portfolio"]["positions"] == []
+    assert status["portfolio"]["equity"] == 100_000
+    assert status["other_accounts"] == [{"account": "CUENTA1", "symbols": ["AAPL"]}]
+    assert second.submitted == []
+
+    engine = engine_for(tmp_path, {}, first)
+    engine.protect()
+    assert list(engine.portfolio.positions) == ["AAPL"]
+    assert engine.status()["other_accounts"] == []
+
+
+def test_portfolio_without_account_number_returns_to_its_account(tmp_path):
+    add_alpaca_position(engine_for(tmp_path, {}))
+    other = FakeAlpaca()
+    other.account = "CUENTA2"
+    engine = engine_for(tmp_path, {}, other)
+    engine.protect()
+    assert not engine.portfolio.positions
+    assert engine.status()["other_accounts"] == [{"account": None, "symbols": ["AAPL"]}]
+
+    owner = FakeAlpaca()
+    owner.held = [{"symbol": "AAPL", "quantity": 10}]
+    engine = engine_for(tmp_path, {}, owner)
+    engine.protect()
+    assert list(engine.portfolio.positions) == ["AAPL"]
+    assert engine.status()["other_accounts"] == []
+
+
+@pytest.mark.parametrize(
+    ("held", "fills", "left", "exit_price"),
+    [
+        (0, [("sell", 110.0)], 0, 110.0),
+        (0, [("buy", 500.0)], 0, 100.0),
+        (4, [("sell", 110.0)], 4, 110.0),
+        (9.98, [], 10, None),
+    ],
+)
+def test_restart_matches_what_alpaca_holds(tmp_path, held, fills, left, exit_price):
+    alpaca = FakeAlpaca()
+    engine = engine_for(tmp_path, {}, alpaca)
+    engine.portfolio.data["account"] = "CUENTA1"
+    add_alpaca_position(engine)
+    alpaca.held = [{"symbol": "AAPL", "quantity": held}] if held else []
+    alpaca.fills = [
+        {"symbol": "AAPL", "side": side, "quantity": 5.0, "price": price,
+         "filled_at": NOW.isoformat()}
+        for side, price in fills
+    ]
+    engine.protect()
+    position = engine.portfolio.positions.get("AAPL", {"quantity": 0})
+    assert position["quantity"] == pytest.approx(left)
+    trades = engine.portfolio.data["trades"]
+    assert [trade["exit"] for trade in trades] == ([exit_price] if exit_price else [])
+    assert alpaca.submitted == []
+
+
+def test_nothing_is_traded_until_the_account_is_known(tmp_path):
+    alpaca = FakeAlpaca()
+    alpaca.account = None
+    engine = engine_for(tmp_path, {"AAPL": 0.004}, alpaca)
+    with pytest.raises(MultiAssetError, match="identificar la cuenta"):
+        engine.start()
+    with pytest.raises(MultiAssetError):
+        engine.run_cycle()
+    assert not engine.armed and alpaca.submitted == []
+    assert "identificar la cuenta" in engine.status()["last_error"]
+    alpaca.account = "CUENTA1"
+    engine.protect()
+    assert engine.status()["last_error"] is None

@@ -21,37 +21,99 @@ RISK_PER_TRADE = 0.01
 MAX_DAILY_LOSS = 0.03
 MAX_DRAWDOWN = 0.10
 MINIMUM_NOTIONAL = 10.0
+# Carteras guardadas antes de registrar el número de cuenta.
+UNKNOWN_ACCOUNT = "anterior"
 REAL_MINIMUM_DAYS, REAL_MINIMUM_TRADES, REAL_PROFIT_FACTOR = 90, 100, 1.3
 
 
 class Portfolio:
     def __init__(self, path: Path, capital: float, tax_rate: float = 0.0) -> None:
         self._path = path
+        self._capital = capital
         self._tax_rate = tax_rate
-        if path.exists():
-            # Un archivo dañado debe fallar: reiniciarlo ocultaría pérdidas.
-            self.data: dict[str, Any] = json.loads(path.read_text("utf-8"))
-        else:
-            self.data = {
-                "capital": capital,
-                "cash": capital,
-                "started_at": None,
-                "peak_equity": capital,
-                "max_drawdown": 0.0,
-                "day": None,
-                "day_start_equity": capital,
-                "halted": False,
-                "positions": {},
-                "pending": {},
-                "trades": [],
-                "equity_curve": [],
-            }
+        self.data: dict[str, Any] = self._load(path) or self._new()
+
+    @staticmethod
+    def _load(path: Path) -> dict[str, Any] | None:
+        # Un archivo dañado debe fallar: reiniciarlo ocultaría pérdidas.
+        return json.loads(path.read_text("utf-8")) if path.exists() else None
+
+    def _new(self) -> dict[str, Any]:
+        capital = self._capital
+        return {
+            "account": None,
+            "capital": capital,
+            "cash": capital,
+            "started_at": None,
+            "peak_equity": capital,
+            "max_drawdown": 0.0,
+            "day": None,
+            "day_start_equity": capital,
+            "halted": False,
+            "positions": {},
+            "pending": {},
+            "trades": [],
+            "equity_curve": [],
+        }
 
     def save(self) -> None:
-        self._path.parent.mkdir(parents=True, exist_ok=True)
-        temporary = self._path.with_suffix(".tmp")
+        self._write(self._path)
+
+    def _write(self, path: Path) -> None:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        temporary = path.with_suffix(".tmp")
         temporary.write_text(json.dumps(self.data, indent=1), "utf-8")
-        os.replace(temporary, self._path)
+        os.replace(temporary, path)
+
+    # Cuentas -----------------------------------------------------------------
+
+    def _archive(self, account: str) -> Path:
+        return self._path.with_name(f"{self._path.stem}-{account}.json")
+
+    @staticmethod
+    def _held_in(data: dict[str, Any], held: dict[str, float]) -> bool:
+        return all(
+            held.get(symbol, 0) > 0
+            for symbol, position in data["positions"].items()
+            if position.get("on_alpaca")
+        )
+
+    def use_account(self, account: str, held: dict[str, float]) -> bool:
+        """Carga la cartera de esta cuenta; True si había otra en uso."""
+        current = self.data.get("account")
+        if current == account:
+            return False
+        if current is None and self._held_in(self.data, held):
+            self.data["account"] = account
+            self.save()
+            return False
+        self._write(self._archive(current or UNKNOWN_ACCOUNT))
+        saved = self._load(self._archive(account))
+        unknown = self._archive(UNKNOWN_ACCOUNT)
+        if saved is None and current is not None:
+            # Cartera sin número de cuenta: es de esta si sus activos están aquí.
+            legacy = self._load(unknown)
+            if legacy and self._held_in(legacy, held):
+                saved = legacy
+        self.data = {**(saved or self._new()), "account": account}
+        self.save()
+        if saved is not None and not self._archive(account).exists():
+            unknown.unlink()
+        return True
+
+    def other_accounts(self) -> list[dict[str, Any]]:
+        """Carteras guardadas de otras cuentas que aún tienen posiciones."""
+        prefix = f"{self._path.stem}-"
+        result = []
+        for path in sorted(self._path.parent.glob(f"{prefix}*.json")):
+            account = path.stem.removeprefix(prefix)
+            data = self._load(path)
+            if account != self.data.get("account") and data["positions"]:
+                result.append({
+                    "account": None if account == UNKNOWN_ACCOUNT else account,
+                    "symbols": sorted(data["positions"]),
+                })
+        return result
 
     @property
     def positions(self) -> dict[str, dict[str, Any]]:
