@@ -1158,6 +1158,10 @@ class PaperTradingBot:
         busy = {item["symbol"] for item in (*positions, *open_orders)}
         open_count = len({item["symbol"] for item in positions})
         if open_count >= strategy.risk.max_open_positions:
+            self._last_decision = (
+                f"Cupos llenos: {open_count} de {strategy.risk.max_open_positions} "
+                "posiciones. Vigila sus stops y objetivos."
+            )
             return 0
         candidates = []
         for symbol in self._active_symbols:

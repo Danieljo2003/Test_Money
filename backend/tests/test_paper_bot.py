@@ -10,6 +10,7 @@ from pydantic import ValidationError
 
 from app.brokers.alpaca.client import AlpacaConnectionError
 from app.brokers.alpaca.paper_trading import (
+    INTRADAY_STRATEGIES,
     RISK_PER_TRADE_BY_LEVEL,
     PaperBotError,
     PaperTradingBot,
@@ -1015,6 +1016,26 @@ def test_short_stays_open_until_the_price_crosses_the_day_average(intraday_bot, 
     order = bot._client.submitted_orders[0]
     assert (order["side"], order["quantity"]) == ("buy", entry["quantity"])
     assert bot._client.canceled_brackets[-1] == "bracket-1"
+
+
+def test_full_slots_are_not_reported_as_missing_signals(intraday_bot):
+    bot, _ = intraday_bot
+    strategy = INTRADAY_STRATEGIES["candles"]
+    positions = [
+        {"symbol": f"S{index}"} for index in range(strategy.risk.max_open_positions)
+    ]
+
+    opened = bot._process_intraday_entries(
+        strategy,
+        account=bot._client.get_account_snapshot(),
+        positions=positions,
+        open_orders=[],
+        risk_state=RiskState(0.0, 100_000.0, False, 5),
+        now=datetime.now(timezone.utc),
+    )
+
+    assert opened == 0
+    assert bot.status()["last_decision"].startswith("Cupos llenos: 5 de 5")
 
 
 @pytest.mark.parametrize("reason", ["near_close", "left_from_yesterday"])
