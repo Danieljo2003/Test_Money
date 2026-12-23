@@ -215,6 +215,7 @@ const EXIT_REASONS: Record<string, string> = {
   stop_loss: "Tocó el stop.",
   take_profit: "Llegó al objetivo.",
   session_end: "Cerró antes del fin de la sesión.",
+  stop_missing: "Se quedó sin stop.",
   profit_protected: "Empezó a devolver la ganancia.",
   losing_too_long: "Llevaba mucho tiempo perdiendo.",
   day_average_crossed: "Cruzó el promedio del día.",

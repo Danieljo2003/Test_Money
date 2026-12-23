@@ -70,9 +70,12 @@ NO_FILL_CONFIRMATION_SECONDS = 10 * 60
 # Margen bajo el stop para que la orden límite se ejecute en caídas rápidas.
 CRYPTO_STOP_LIMIT_OFFSET = 0.02
 CANCEL_CONFIRMATION_ATTEMPTS = 5
+# Alpaca ha tardado 14 segundos. El bot reintenta solo; el botón no.
+MANUAL_CANCEL_ATTEMPTS = 25
 # Las órdenes a mercado se ejecutan en 1 o 2 segundos.
 FILL_WAIT_SECONDS = 3
-# Entre velas se vigilan las operaciones que protegen su ganancia.
+# Entre velas se vigilan las operaciones que protegen su ganancia y se terminan
+# las salidas que Alpaca no confirmó.
 WATCH_INTERVAL_SECONDS = 15
 TRADE_NOTICE_EVENT = "trade_notice"
 NASDAQ_SYMBOL = "QQQ"
@@ -184,9 +187,13 @@ class RiskState:
 class WatchedPosition:
     opened_at: datetime
     best_result: float = 0.0
-    # Se conserva para terminar la salida aunque el precio cambie mientras
-    # Alpaca cancela el stop.
-    exit_reason: str | None = None
+
+
+@dataclass
+class PendingExit:
+    reason: str
+    attempts: int = 0
+    warned_after_close: bool = False
 
 
 class PaperTradingBot:
@@ -225,6 +232,9 @@ class PaperTradingBot:
         self._active_crypto_symbols: tuple[str, ...] = ()
         self._crypto_asset_specs: dict[str, dict[str, Any]] = {}
         self._watched: dict[str, WatchedPosition] = {}
+        # Una salida empezada se termina aunque el precio cambie, porque la
+        # posición ya puede estar sin stop.
+        self._pending_exits: dict[str, PendingExit] = {}
 
     def close(self) -> None:
         self._engine.dispose()
@@ -1526,33 +1536,6 @@ class PaperTradingBot:
     ) -> None:
         """Cierra lo que Alpaca no puede: fin de sesión, promedio y protección."""
         symbol = position["symbol"]
-        strategy = signal["intraday_strategy"]
-        opened_at = signal["data_timestamp"]
-        if opened_at.tzinfo is None:
-            opened_at = opened_at.replace(tzinfo=timezone.utc)
-        if (
-            time_to_close <= intraday_impulse.CLOSE_BEFORE_SESSION_END
-            or opened_at.astimezone(NEW_YORK).date() < now.astimezone(NEW_YORK).date()
-        ):
-            exit_reason = "session_end"
-        elif strategy.protects_profit:
-            exit_reason = self._protection_exit(position, signal, now)
-            if exit_reason is None:
-                return
-        elif not strategy.exits_on_day_average:
-            return
-        else:
-            loaded = self._load_intraday_signal(strategy, symbol, now)
-            if (
-                loaded is None
-                or loaded[1] <= opened_at
-                or not intraday_impulse.crossed_day_average(
-                    loaded[0], signal["direction"]
-                )
-            ):
-                return
-            exit_reason = "day_average_crossed"
-
         with Session(self._engine) as session:
             broker_order_id = session.scalar(
                 select(Order.broker_order_id).where(
@@ -1563,6 +1546,18 @@ class PaperTradingBot:
             )
         if broker_order_id is None:
             raise PaperBotError(f"No se encontró la orden de entrada de {symbol}.")
+        pending_exit = self._pending_exits.get(symbol)
+        if pending_exit is None:
+            exit_reason = self._intraday_exit_reason(
+                position, signal, time_to_close, now
+            )
+            if exit_reason is None:
+                if self._client.has_live_stop(broker_order_id):
+                    return
+                exit_reason = "stop_missing"
+            pending_exit = PendingExit(exit_reason)
+            self._pending_exits[symbol] = pending_exit
+        pending_exit.attempts += 1
         for attempt in range(CANCEL_CONFIRMATION_ATTEMPTS):
             if self._client.cancel_bracket_exits(broker_order_id):
                 break
@@ -1574,6 +1569,12 @@ class PaperTradingBot:
                 decision="blocked",
                 reason=f"Salida de {symbol} en espera: Alpaca sigue cancelando el stop.",
             )
+            if pending_exit.attempts == 2:
+                self._notify(
+                    f"🚨 Todavía no puedo cerrar {symbol} y puede estar sin stop\n"
+                    "🔁 Sigo intentando cada 15 segundos mientras el mercado esté "
+                    "abierto. También puedes cerrarla en el panel."
+                )
             return
         # El stop o el objetivo pudo ejecutarse mientras se cancelaba.
         quantity = next(
@@ -1591,10 +1592,38 @@ class PaperTradingBot:
             symbol=symbol,
             quantity=quantity,
             signal_id=signal["id"],
-            reason=exit_reason,
+            reason=pending_exit.reason,
             timestamp=now.replace(second=0, microsecond=0),
             side="sell" if signal["direction"] == "long" else "buy",
         )
+
+    def _intraday_exit_reason(
+        self,
+        position: dict[str, Any],
+        signal: dict[str, Any],
+        time_to_close: timedelta,
+        now: datetime,
+    ) -> str | None:
+        strategy = signal["intraday_strategy"]
+        opened_at = signal["data_timestamp"]
+        if opened_at.tzinfo is None:
+            opened_at = opened_at.replace(tzinfo=timezone.utc)
+        if (
+            time_to_close <= intraday_impulse.CLOSE_BEFORE_SESSION_END
+            or opened_at.astimezone(NEW_YORK).date() < now.astimezone(NEW_YORK).date()
+        ):
+            return "session_end"
+        if strategy.protects_profit:
+            return self._protection_exit(position, signal, now)
+        if strategy.exits_on_day_average:
+            loaded = self._load_intraday_signal(strategy, position["symbol"], now)
+            if (
+                loaded is not None
+                and loaded[1] > opened_at
+                and intraday_impulse.crossed_day_average(loaded[0], signal["direction"])
+            ):
+                return "day_average_crossed"
+        return None
 
     def _protection_exit(
         self, position: dict[str, Any], signal: dict[str, Any], now: datetime
@@ -1606,13 +1635,11 @@ class PaperTradingBot:
             self._watched[symbol] = watched
         result = float(position["unrealized_pl"])
         watched.best_result = max(watched.best_result, result)
-        if watched.exit_reason is None:
-            watched.exit_reason = self._protection_rules().exit_reason(
-                result=result,
-                best_result=watched.best_result,
-                minutes_open=(now - watched.opened_at).total_seconds() / 60,
-            )
-        return watched.exit_reason
+        return self._protection_rules().exit_reason(
+            result=result,
+            best_result=watched.best_result,
+            minutes_open=(now - watched.opened_at).total_seconds() / 60,
+        )
 
     def _resume_watch(
         self, position: dict[str, Any], signal: dict[str, Any], now: datetime
@@ -1929,8 +1956,16 @@ class PaperTradingBot:
         # Con el mercado cerrado la orden esperaría hasta la apertura, y la
         # posición pasaría todo ese tiempo sin stop.
         if not is_crypto and not market_open:
+            protected = any(
+                order["symbol"] == symbol for order in self._client.get_open_orders()
+            )
             raise PaperBotError(
-                f"{symbol} se puede cerrar cuando abra el mercado; conserva su stop."
+                f"{symbol} se puede cerrar cuando abra el mercado; "
+                + (
+                    "conserva sus órdenes en Alpaca."
+                    if protected
+                    else "ahora no tiene stop en Alpaca."
+                )
             )
         position = self._held_position(symbol)
         if position is None:
@@ -1946,9 +1981,18 @@ class PaperTradingBot:
             self._set_signal_status(signal_id, "managed_position")
 
         if not self._cancel_symbol_orders(symbol, signal_id):
+            retries = bool(
+                self._armed.is_set() and signal and signal["intraday_strategy"]
+            )
+            if retries:
+                self._pending_exits[symbol] = PendingExit("manual_close")
             raise PaperBotError(
                 f"{symbol} sigue abierta: Alpaca no terminó de cancelar su stop. "
-                "Puede estar sin protección; intenta cerrarla de nuevo."
+                + (
+                    "El bot intentará cerrarla cada 15 segundos."
+                    if retries
+                    else "Puede estar sin protección; intenta cerrarla de nuevo."
+                )
             )
         # El stop o el objetivo pudo ejecutarse mientras se cancelaba.
         position = self._held_position(symbol)
@@ -2003,7 +2047,7 @@ class PaperTradingBot:
                     Order.order_type.in_((INTRADAY_ORDER_TYPE, "market_bracket")),
                 )
             )
-        for attempt in range(CANCEL_CONFIRMATION_ATTEMPTS):
+        for attempt in range(MANUAL_CANCEL_ATTEMPTS):
             # Alpaca no lista el stop en espera de una bracket; se busca por su orden.
             released = bracket_id is None or self._client.cancel_bracket_exits(bracket_id)
             pending = [
@@ -2019,7 +2063,7 @@ class PaperTradingBot:
                 except AlpacaConnectionError:
                     # Pudo cancelarse junto con su pareja; la próxima vuelta lo confirma.
                     logger.info("Cancelación de %s pendiente de confirmar.", symbol)
-            if attempt < CANCEL_CONFIRMATION_ATTEMPTS - 1:
+            if attempt < MANUAL_CANCEL_ATTEMPTS - 1:
                 time_module.sleep(1)
         return False
 
@@ -2222,6 +2266,7 @@ class PaperTradingBot:
     ) -> None:
         protective_orders: dict[str, list[dict[str, Any]]] = {}
         open_symbols = set()
+        connection_error: AlpacaConnectionError | None = None
         # El stop y el objetivo de una bracket siguen abiertos mientras dura la
         # posición; solo una orden propia sin ejecutar obliga a esperar.
         unfilled_symbols = {
@@ -2261,12 +2306,16 @@ class PaperTradingBot:
 
             if signal["intraday_strategy"]:
                 if market_open and side == signal["direction"]:
-                    self._manage_intraday_position(
-                        position=position,
-                        signal=signal,
-                        time_to_close=time_to_close,
-                        now=now,
-                    )
+                    try:
+                        self._manage_intraday_position(
+                            position=position,
+                            signal=signal,
+                            time_to_close=time_to_close,
+                            now=now,
+                        )
+                    except AlpacaConnectionError as exc:
+                        # Las demás posiciones se revisan antes de reintentar.
+                        connection_error = exc
                 continue
             if side != "long":
                 continue
@@ -2351,6 +2400,8 @@ class PaperTradingBot:
                     reason=exit_reason,
                     timestamp=now.replace(second=0, microsecond=0),
                 )
+        if connection_error is not None:
+            raise connection_error
 
     def _process_crypto_symbol(
         self,
@@ -2534,6 +2585,7 @@ class PaperTradingBot:
         broker_orders = self._client.get_recent_orders(days=30)
         self._reconcile_orders(broker_orders)
         self._close_orphan_signals(positions)
+        self._forget_finished_exits(positions)
         self._last_decision = (
             "Revisó el mercado; ninguna acción da señal todavía."
             if clock["is_open"]
@@ -2646,25 +2698,60 @@ class PaperTradingBot:
                 time_module.sleep(FILL_WAIT_SECONDS)
             self._announce_trades()
 
+    def _forget_finished_exits(self, positions: list[dict[str, Any]]) -> None:
+        held = {item["symbol"] for item in positions}
+        self._pending_exits = {
+            symbol: item
+            for symbol, item in self._pending_exits.items()
+            if symbol in held
+        }
+
+    def _warn_open_after_close(self) -> None:
+        unwarned = {
+            symbol: item
+            for symbol, item in self._pending_exits.items()
+            if not item.warned_after_close
+        }
+        if not unwarned:
+            return
+        held = {item["symbol"] for item in self._client.get_positions()}
+        for symbol, item in unwarned.items():
+            item.warned_after_close = True
+            if symbol in held:
+                self._notify(
+                    f"🚨 El mercado cerró y {symbol} sigue abierta, quizá sin stop\n"
+                    "🌅 La cerraré cuando abra, si me dejas encendido."
+                )
+
+    def _needs_watch(self) -> bool:
+        """Algo no puede esperar a la próxima vela, incluido un ciclo que falló."""
+        return bool(
+            self._watched or self._pending_exits or self._consecutive_failures
+        )
+
     def _run_exclusive_watch(self) -> None:
-        """Vigila las operaciones protegidas y, si una cierra, busca otra entrada."""
+        """Entre velas: protege ganancias, termina salidas y repite un ciclo fallido."""
         with self._operation_lock:
             if not self._armed.is_set():
                 return
             clock = self._client.get_market_clock()
             if not clock["is_open"]:
+                self._warn_open_after_close()
                 return
             last_order = self._last_order
             positions = self._client.get_positions()
-            # Si falta alguna, la cerró su stop, su objetivo o la salida anterior.
-            if self._watched.keys() <= {item["symbol"] for item in positions}:
+            self._forget_finished_exits(positions)
+            # Si falta una protegida, la cerró su stop, su objetivo o su salida.
+            slot_freed = not self._watched.keys() <= {
+                item["symbol"] for item in positions
+            }
+            if not slot_freed and not self._consecutive_failures:
+                symbols = self._watched.keys() | self._pending_exits.keys()
                 broker_orders = self._client.get_recent_orders(days=30)
                 self._reconcile_orders(broker_orders)
                 now = datetime.now(timezone.utc)
                 self._manage_open_positions(
-                    positions=[
-                        item for item in positions if item["symbol"] in self._watched
-                    ],
+                    positions=[item for item in positions if item["symbol"] in symbols],
                     open_orders=self._client.get_open_orders(),
                     broker_orders=broker_orders,
                     market_open=True,
@@ -2675,9 +2762,13 @@ class PaperTradingBot:
                     return
                 time_module.sleep(FILL_WAIT_SECONDS)
                 last_order = self._last_order
-            self._run_cycle()
-            if self._last_order is not last_order:
-                time_module.sleep(FILL_WAIT_SECONDS)
+                slot_freed = bool(self._watched.keys() & self._pending_exits.keys())
+            if slot_freed or self._consecutive_failures:
+                self._run_cycle()
+                self._consecutive_failures = 0
+                self._last_error = None
+                if self._last_order is not last_order:
+                    time_module.sleep(FILL_WAIT_SECONDS)
             self._announce_trades()
 
     async def _wait_for_next_cycle(self) -> None:
@@ -2686,21 +2777,21 @@ class PaperTradingBot:
             datetime.now(timezone.utc)
         )
         while self._armed.is_set():
-            remaining = max(next_cycle - time_module.monotonic(), 0.0)
-            watches = bool(self._watched) and remaining > WATCH_INTERVAL_SECONDS
+            remaining = next_cycle - time_module.monotonic()
+            if remaining <= 0:
+                return
             try:
                 await asyncio.wait_for(
-                    self._wake.wait(),
-                    timeout=WATCH_INTERVAL_SECONDS if watches else remaining,
+                    self._wake.wait(), timeout=min(remaining, WATCH_INTERVAL_SECONDS)
                 )
             except asyncio.TimeoutError:
                 pass
-            if not watches:
-                return
+            if not self._needs_watch() or time_module.monotonic() >= next_cycle:
+                continue
             try:
                 await asyncio.to_thread(self._run_exclusive_watch)
             except (AlpacaConnectionError, OperationalError) as exc:
-                # El stop y el objetivo siguen en Alpaca; se reintenta en segundos.
+                # Se reintenta en segundos sin acercar la pausa por errores.
                 logger.warning("Vigilancia pendiente: %s", type(exc).__name__)
             except Exception as exc:
                 self._handle_cycle_error(exc)
@@ -2803,6 +2894,7 @@ class PaperTradingBot:
         self._consecutive_failures = 0
         # En pausa no se vigiló: la mejor ganancia se recupera de las velas.
         self._watched = {}
+        self._pending_exits = {}
         self._wake.clear()
         self._armed.set()
         self._task = asyncio.create_task(self._run())

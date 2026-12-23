@@ -537,12 +537,7 @@ class AlpacaPaperClient:
                 f"No fue posible cancelar la orden Paper: {type(exc).__name__}"
             ) from exc
 
-    def cancel_bracket_exits(self, order_id: str) -> bool:
-        """Cancela el stop y el objetivo de una bracket ya ejecutada.
-
-        Devuelve True cuando ninguna de las dos sigue activa, que es cuando
-        Alpaca libera las acciones para cerrar la posición.
-        """
+    def _active_bracket_legs(self, order_id: str) -> list[Any]:
         self.verify_paper_environment()
         try:
             order = self._client.get_order_by_id(
@@ -552,12 +547,26 @@ class AlpacaPaperClient:
             raise AlpacaConnectionError(
                 f"No fue posible consultar la orden Paper: {type(exc).__name__}"
             ) from exc
-        active = [
+        return [
             leg
             for leg in order.legs or []
             if str(getattr(leg.status, "value", leg.status))
             not in FINISHED_ORDER_STATUSES
         ]
+
+    def has_live_stop(self, order_id: str) -> bool:
+        """Si la bracket ya ejecutada conserva su stop en Alpaca."""
+        return any(
+            leg.stop_price is not None for leg in self._active_bracket_legs(order_id)
+        )
+
+    def cancel_bracket_exits(self, order_id: str) -> bool:
+        """Cancela el stop y el objetivo de una bracket ya ejecutada.
+
+        Devuelve True cuando ninguna de las dos sigue activa, que es cuando
+        Alpaca libera las acciones para cerrar la posición.
+        """
+        active = self._active_bracket_legs(order_id)
         for leg in active:
             # Alpaca cancela las dos juntas: la segunda puede no existir ya, y
             # la próxima consulta confirma el estado.

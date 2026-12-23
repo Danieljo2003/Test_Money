@@ -14,6 +14,7 @@ from app.brokers.alpaca.paper_trading import (
     RISK_PER_TRADE_BY_LEVEL,
     PaperBotError,
     PaperTradingBot,
+    PendingExit,
     RiskState,
 )
 from app.core.config import Settings
@@ -39,6 +40,7 @@ class FakePaperClient:
         self.bracket_orders = []
         self.canceled_brackets = []
         self.bracket_released = True
+        self.stop_is_live = True
 
     def verify_paper_environment(self):
         return None
@@ -99,6 +101,9 @@ class FakePaperClient:
             "client_order_id": order["client_order_id"],
             "status": "accepted",
         }
+
+    def has_live_stop(self, order_id):
+        return self.stop_is_live
 
     def cancel_bracket_exits(self, order_id):
         self.canceled_brackets.append(order_id)
@@ -1516,3 +1521,137 @@ def test_protection_numbers_and_notices_are_isolated_by_trading_account(tmp_path
     assert second._trade_context(fill)["signal"] is None
     first.close()
     second.close()
+
+
+@pytest.fixture
+def candle_short(intraday_bot, mocker):
+    """Un corto abierto en el modo Velas."""
+    bot, _ = intraday_bot
+    nasdaq_moves(bot, mocker, "short")
+    mocker.patch("app.brokers.alpaca.paper_trading.time_module.sleep")
+    bot._persist_mode("candles")
+    bot._active_symbols = ("TSLA",)
+    bot._shortable_symbols = frozenset({"TSLA", "AMD"})
+    bot._run_cycle()
+    hold_short(bot, mocker)
+    yield bot
+
+
+def test_session_end_is_retried_until_alpaca_releases_the_shares(candle_short, mocker):
+    bot = candle_short
+    notify = mocker.patch.object(bot, "_notify")
+    bot._client.time_to_close = timedelta(minutes=5)
+    bot._client.bracket_released = False
+    bot._run_exclusive_cycle()
+    assert bot._needs_watch()
+    notify.assert_not_called()
+
+    for _ in range(3):
+        bot._run_exclusive_watch()
+    assert bot._client.submitted_orders == []
+    # Un solo aviso, no uno cada 15 segundos.
+    assert "TSLA" in notify.call_args.args[0]
+    notify.assert_called_once()
+
+    bot._client.clock_open = False
+    for _ in range(2):
+        bot._run_exclusive_watch()
+    assert notify.call_count == 2
+    assert "El mercado cerró" in notify.call_args.args[0]
+    bot._client.clock_open = True
+
+    bot._client.bracket_released = True
+    bot._run_exclusive_watch()
+    assert bot._client.submitted_orders[0]["side"] == "buy"
+    assert exit_reasons(bot) == ["session_end"]
+
+    bot._client.positions = []
+    bot._run_exclusive_watch()
+    assert not bot._needs_watch()
+
+
+def test_exits_between_candles_do_not_open_candle_trades(candle_short):
+    bot = candle_short
+    bot._active_symbols = ("AMD", "TSLA")
+    bot._pending_exits["TSLA"] = PendingExit("session_end")
+    bot._run_exclusive_watch()
+    assert len(bot._client.submitted_orders) == 1
+    assert len(bot._client.bracket_orders) == 1
+
+
+def test_position_without_stop_is_closed(candle_short):
+    bot = candle_short
+    bot._run_cycle()
+    assert bot._client.submitted_orders == []
+    bot._client.stop_is_live = False
+    bot._run_cycle()
+    assert exit_reasons(bot) == ["stop_missing"]
+
+
+def test_a_connection_error_does_not_leave_other_positions_open(tmp_path, mocker):
+    bot = create_test_bot(tmp_path)
+    bot._armed.set()
+    positions = [
+        {"symbol": symbol, "quantity": -1.0, "side": "short"}
+        for symbol in ("AAPL", "AMD", "AMZN")
+    ]
+    mocker.patch.object(
+        bot,
+        "_active_signal",
+        return_value={
+            "id": 1,
+            "status": "managed_position",
+            "direction": "short",
+            "intraday_strategy": INTRADAY_STRATEGIES["candles"],
+        },
+    )
+    manage = mocker.patch.object(
+        bot,
+        "_manage_intraday_position",
+        side_effect=[AlpacaConnectionError("corte"), None, None],
+    )
+    with pytest.raises(AlpacaConnectionError):
+        bot._manage_open_positions(
+            positions=positions,
+            open_orders=[],
+            broker_orders=[],
+            market_open=True,
+            now=datetime.now(timezone.utc),
+        )
+    assert manage.call_count == 3
+    bot.close()
+
+
+def test_a_failed_cycle_is_repeated_without_waiting_for_the_next_candle(
+    candle_short, mocker
+):
+    bot = candle_short
+    bot._handle_cycle_error(AlpacaConnectionError("corte"))
+    assert bot._needs_watch()
+    cycle = mocker.patch.object(bot, "_run_cycle")
+    bot._run_exclusive_watch()
+    cycle.assert_called_once()
+    assert not bot._needs_watch()
+    assert bot.status()["last_error"] is None
+
+
+def test_bot_finishes_a_manual_close_that_alpaca_delayed(candle_short, mocker):
+    bot = candle_short
+    mocker.patch("app.brokers.alpaca.paper_trading.INITIAL_SYMBOLS", {"TSLA"})
+    bot._client.bracket_released = False
+    result = bot.close_positions(["TSLA"])[0]
+    assert result["ok"] is False
+    assert "cada 15 segundos" in result["message"]
+
+    bot._client.bracket_released = True
+    bot._run_exclusive_watch()
+    assert exit_reasons(bot) == ["manual_close"]
+
+
+def test_closing_after_hours_says_if_the_stop_is_missing(candle_short, mocker):
+    bot = candle_short
+    mocker.patch("app.brokers.alpaca.paper_trading.INITIAL_SYMBOLS", {"TSLA"})
+    bot._client.clock_open = False
+    assert "conserva" in bot.close_positions(["TSLA"])[0]["message"]
+    bot._client.open_orders = []
+    assert "no tiene stop" in bot.close_positions(["TSLA"])[0]["message"]

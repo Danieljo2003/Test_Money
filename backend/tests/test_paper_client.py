@@ -818,3 +818,19 @@ def test_bracket_exits_are_released_only_when_both_legs_finished(mocker):
     legs[0].status = legs[1].status = "canceled"
     assert client.cancel_bracket_exits("parent") is True
     assert client._client.cancel_order_by_id.call_count == 2
+
+
+@pytest.mark.parametrize(
+    ("stop_status", "expected"), [("held", True), ("new", True), ("canceled", False)]
+)
+def test_live_stop_ignores_the_target(mocker, stop_status, expected):
+    client = AlpacaPaperClient.__new__(AlpacaPaperClient)
+    client._client = mocker.Mock()
+    mocker.patch.object(client, "verify_paper_environment")
+    client._client.get_order_by_id.return_value = SimpleNamespace(
+        legs=[
+            SimpleNamespace(id="target", status="new", stop_price=None),
+            SimpleNamespace(id="stop", status=stop_status, stop_price="99.5"),
+        ]
+    )
+    assert client.has_live_stop("parent") is expected
