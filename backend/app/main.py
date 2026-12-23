@@ -84,6 +84,10 @@ TradingMode = Literal["trend", "long_short", "candles"]
 class ModeRequest(BaseModel):
     mode: TradingMode
 
+class ClosePositionsRequest(BaseModel):
+    confirmation: Literal["CLOSE_POSITIONS"]
+    symbols: list[str] = Field(min_length=1, max_length=50)
+
 def get_paper_bot() -> PaperTradingBot:
     global _paper_bot
     if _paper_bot is None:
@@ -433,6 +437,13 @@ def get_positions() -> dict:
         return {"positions": client.get_positions(), "trading_mode": "paper"}
     except (AlpacaConnectionError, ValueError) as exc:
         raise HTTPException(status_code=503, detail=str(exc)) from exc
+
+@app.post("/api/positions/close")
+def close_positions(request: ClosePositionsRequest) -> dict:
+    try:
+        return {"results": get_paper_bot().close_positions(request.symbols)}
+    except (AlpacaConnectionError, PaperBotError, ValueError, SQLAlchemyError) as exc:
+        raise bot_http_error(exc) from exc
 
 @app.get("/api/market-data/{symbol}/bars")
 def get_market_bars(

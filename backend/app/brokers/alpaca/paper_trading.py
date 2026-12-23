@@ -178,6 +178,8 @@ class PaperTradingBot:
         self._risk_manager = risk_manager or RiskManager()
         self._armed = threading.Event()
         self._wake = asyncio.Event()
+        # Un ciclo y un cierre manual no pueden mover la misma posición a la vez.
+        self._operation_lock = threading.Lock()
         self._task: asyncio.Task[None] | None = None
         self._last_cycle: datetime | None = None
         self._last_error: str | None = None
@@ -1558,6 +1560,7 @@ class PaperTradingBot:
         reason: str,
         timestamp: datetime,
         side: str = "sell",
+        manual: bool = False,
     ) -> None:
         is_crypto = symbol in CRYPTO_SCANNER_SYMBOLS
         client_order_id = self._exit_order_id(symbol, reason, timestamp)
@@ -1572,7 +1575,7 @@ class PaperTradingBot:
             order_type=order_type,
         ):
             return
-        if not self._armed.is_set():
+        if not manual and not self._armed.is_set():
             self._update_order(
                 client_order_id,
                 status="cancelled_before_submit",
@@ -1607,6 +1610,128 @@ class PaperTradingBot:
             "Venta Paper" if side == "sell" else "Cierre de corto Paper",
             f"{symbol} × {quantity}. Motivo: {reason}.",
         )
+
+    def close_positions(self, symbols: list[str]) -> list[dict[str, Any]]:
+        """Cierra a mercado lo que pide el usuario, aunque el bot esté en pausa."""
+        with self._operation_lock:
+            market_open = self._client.get_market_clock()["is_open"]
+            self._reconcile_orders(self._client.get_recent_orders(days=30))
+            self._close_orphan_signals(self._client.get_positions())
+            results = []
+            for symbol in dict.fromkeys(symbols):
+                try:
+                    message = self._close_manually(symbol, market_open)
+                    results.append({"symbol": symbol, "ok": True, "message": message})
+                except (AlpacaConnectionError, PaperBotError, ValueError) as exc:
+                    results.append({"symbol": symbol, "ok": False, "message": str(exc)})
+            time_module.sleep(1)
+            try:
+                self._reconcile_orders(self._client.get_recent_orders(days=30))
+            except AlpacaConnectionError:
+                logger.warning("El próximo ciclo confirmará los cierres manuales.")
+            self._last_decision = "Cierre manual. " + " ".join(
+                item["message"] for item in results
+            )
+            return results
+
+    def _close_manually(self, symbol: str, market_open: bool) -> str:
+        is_crypto = symbol in CRYPTO_SCANNER_SYMBOLS
+        if not is_crypto and symbol not in INITIAL_SYMBOLS:
+            raise PaperBotError(f"{symbol} no es del bot; ciérrala en Alpaca.")
+        # Con el mercado cerrado la orden esperaría hasta la apertura, y la
+        # posición pasaría todo ese tiempo sin stop.
+        if not is_crypto and not market_open:
+            raise PaperBotError(
+                f"{symbol} se puede cerrar cuando abra el mercado; conserva su stop."
+            )
+        position = self._held_position(symbol)
+        if position is None:
+            return f"{symbol} ya estaba cerrada."
+        signal = self._active_signal(symbol, include_filled=True)
+        if signal is not None and signal["status"] == "exit_pending":
+            raise PaperBotError(f"{symbol} ya tiene una orden de cierre en curso.")
+        side = str(position["side"]).lower()
+        if signal is None or signal["direction"] != side:
+            signal_id = self._register_manual_signal(position)
+        else:
+            signal_id = signal["id"]
+            self._set_signal_status(signal_id, "managed_position")
+
+        if not self._cancel_symbol_orders(symbol, signal_id):
+            raise PaperBotError(
+                f"{symbol} sigue abierta: Alpaca no terminó de cancelar su stop. "
+                "Puede estar sin protección; intenta cerrarla de nuevo."
+            )
+        # El stop o el objetivo pudo ejecutarse mientras se cancelaba.
+        position = self._held_position(symbol)
+        if position is None or str(position["side"]).lower() != side:
+            return f"{symbol} ya se había cerrado con su stop u objetivo."
+        try:
+            self._submit_position_exit(
+                symbol=symbol,
+                quantity=abs(float(position["quantity"])),
+                signal_id=signal_id,
+                reason="manual_close",
+                timestamp=datetime.now(timezone.utc),
+                side="sell" if side == "long" else "buy",
+                manual=True,
+            )
+        except PaperBotError as exc:
+            raise PaperBotError(
+                f"Alpaca no confirmó el cierre de {symbol}. Revísala en Alpaca: "
+                "si sigue abierta, ya no tiene stop."
+            ) from exc
+        return f"{symbol}: orden de cierre enviada."
+
+    def _held_position(self, symbol: str) -> dict[str, Any] | None:
+        return next(
+            (item for item in self._client.get_positions() if item["symbol"] == symbol),
+            None,
+        )
+
+    def _register_manual_signal(self, position: dict[str, Any]) -> int:
+        """Da registro a una posición que el bot no abrió, para poder cerrarla."""
+        with Session(self._engine) as session:
+            signal = TradingSignal(
+                symbol=position["symbol"],
+                direction=str(position["side"]).lower(),
+                status="managed_position",
+                rationale="Posición cerrada desde el panel.",
+                entry_price=Decimal(str(position["average_entry_price"])),
+                data_timestamp=datetime.now(timezone.utc),
+            )
+            session.add(signal)
+            session.commit()
+            return signal.id
+
+    def _cancel_symbol_orders(self, symbol: str, signal_id: int) -> bool:
+        """Cancela stop, objetivo y entradas pendientes; True si no queda nada."""
+        with Session(self._engine) as session:
+            bracket_id = session.scalar(
+                select(Order.broker_order_id).where(
+                    Order.signal_id == signal_id,
+                    Order.order_type.in_((INTRADAY_ORDER_TYPE, "market_bracket")),
+                )
+            )
+        for attempt in range(CANCEL_CONFIRMATION_ATTEMPTS):
+            # Alpaca no lista el stop en espera de una bracket; se busca por su orden.
+            released = bracket_id is None or self._client.cancel_bracket_exits(bracket_id)
+            pending = [
+                order
+                for order in self._client.get_open_orders()
+                if order["symbol"] == symbol
+            ]
+            if released and not pending:
+                return True
+            for order in pending:
+                try:
+                    self._client.cancel_order(order["id"])
+                except AlpacaConnectionError:
+                    # Pudo cancelarse junto con su pareja; la próxima vuelta lo confirma.
+                    logger.info("Cancelación de %s pendiente de confirmar.", symbol)
+            if attempt < CANCEL_CONFIRMATION_ATTEMPTS - 1:
+                time_module.sleep(1)
+        return False
 
     def _crypto_spec(self, symbol: str) -> dict[str, Any]:
         return self._crypto_asset_specs.get(symbol, {})
@@ -2219,6 +2344,11 @@ class PaperTradingBot:
             )
         self._last_cycle = now
 
+    def _run_exclusive_cycle(self) -> None:
+        with self._operation_lock:
+            if self._armed.is_set():
+                self._run_cycle()
+
     def _handle_cycle_error(self, exc: Exception) -> None:
         """Tolera cortes breves; pausa ante errores repetidos o ambiguos.
 
@@ -2256,7 +2386,7 @@ class PaperTradingBot:
     async def _run(self) -> None:
         while self._armed.is_set():
             try:
-                await asyncio.to_thread(self._run_cycle)
+                await asyncio.to_thread(self._run_exclusive_cycle)
                 self._consecutive_failures = 0
                 self._last_error = None
             except Exception as exc:

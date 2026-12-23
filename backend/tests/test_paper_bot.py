@@ -1018,6 +1018,78 @@ def test_short_stays_open_until_the_price_crosses_the_day_average(intraday_bot, 
     assert bot._client.canceled_brackets[-1] == "bracket-1"
 
 
+@pytest.mark.parametrize("armed", [True, False])
+def test_manual_close_buys_back_a_short_without_leaving_its_stop(
+    intraday_bot, mocker, armed
+):
+    bot, _ = intraday_bot
+    bot._active_symbols = ("TSLA",)
+    bot._run_cycle()
+    entry = hold_short(bot, mocker)
+    mocker.patch("app.brokers.alpaca.paper_trading.time_module.sleep")
+    mocker.patch("app.brokers.alpaca.paper_trading.INITIAL_SYMBOLS", {"TSLA"})
+    if not armed:
+        bot._armed.clear()
+
+    results = bot.close_positions(["TSLA"])
+
+    assert results[0]["ok"] is True
+    order = bot._client.submitted_orders[0]
+    assert (order["side"], order["quantity"]) == ("buy", entry["quantity"])
+    assert bot._client.canceled_brackets
+    assert bot._client.open_orders == []
+    with Session(bot._engine) as session:
+        assert session.query(TradingSignal).one().status == "closed"
+
+
+@pytest.mark.parametrize("reason", ["market_closed", "stop_not_released"])
+def test_manual_close_does_not_sell_when_it_is_not_safe(intraday_bot, mocker, reason):
+    bot, _ = intraday_bot
+    bot._active_symbols = ("TSLA",)
+    bot._run_cycle()
+    hold_short(bot, mocker)
+    mocker.patch("app.brokers.alpaca.paper_trading.time_module.sleep")
+    mocker.patch("app.brokers.alpaca.paper_trading.INITIAL_SYMBOLS", {"TSLA"})
+    if reason == "market_closed":
+        bot._client.clock_open = False
+    else:
+        bot._client.bracket_released = False
+
+    results = bot.close_positions(["TSLA"])
+
+    assert results[0]["ok"] is False
+    assert bot._client.submitted_orders == []
+    # Con el mercado cerrado el stop no se toca.
+    assert bool(bot._client.canceled_brackets) is (reason == "stop_not_released")
+
+
+def test_closing_all_continues_after_one_failure(intraday_bot, mocker):
+    bot, _ = intraday_bot
+    mocker.patch("app.brokers.alpaca.paper_trading.time_module.sleep")
+    bot._client.positions = [
+        {
+            "symbol": symbol,
+            "quantity": 3.0,
+            "side": "long",
+            "average_entry_price": 100.0,
+            "market_value": 300.0,
+        }
+        for symbol in ("AAPL", "ZZZZ", "MSFT")
+    ]
+
+    results = bot.close_positions(["AAPL", "ZZZZ", "MSFT", "AMD", "AAPL"])
+
+    assert [(item["symbol"], item["ok"]) for item in results] == [
+        ("AAPL", True),
+        ("ZZZZ", False),
+        ("MSFT", True),
+        ("AMD", True),
+    ]
+    assert [
+        (order["symbol"], order["side"]) for order in bot._client.submitted_orders
+    ] == [("AAPL", "sell"), ("MSFT", "sell")]
+
+
 def test_full_slots_are_not_reported_as_missing_signals(intraday_bot):
     bot, _ = intraday_bot
     strategy = INTRADAY_STRATEGIES["candles"]

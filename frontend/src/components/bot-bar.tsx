@@ -1,16 +1,9 @@
 "use client";
 
-import { useRef, useState } from "react";
+import { useState } from "react";
+import { useQuestion } from "@/components/question";
 import { post, useNow, type BotStatus, type Mode, type Scan } from "@/lib/api";
 import { clockTime, moment, percent } from "@/lib/format";
-
-type Question = {
-  title: string;
-  body: string;
-  confirm: string;
-  danger?: boolean;
-  action: () => Promise<void>;
-};
 
 const MODES: { value: Mode; label: string }[] = [
   { value: "trend", label: "Tendencia" },
@@ -36,8 +29,7 @@ export function BotBar({
   onChange: () => void;
 }) {
   const now = useNow();
-  const dialogRef = useRef<HTMLDialogElement>(null);
-  const [question, setQuestion] = useState<Question | null>(null);
+  const { ask, dialog } = useQuestion();
   const [busy, setBusy] = useState(false);
   const [failure, setFailure] = useState("");
 
@@ -60,11 +52,6 @@ export function BotBar({
       setBusy(false);
       onChange();
     }
-  }
-
-  function ask(next: Question) {
-    setQuestion(next);
-    dialogRef.current?.showModal();
   }
 
   function askToStart() {
@@ -201,25 +188,7 @@ export function BotBar({
           </button>
         )}
       </div>
-      <dialog ref={dialogRef} aria-labelledby="question-title">
-        <h2 id="question-title">{question?.title}</h2>
-        <p>{question?.body}</p>
-        <div className="dialog-actions">
-          <button type="button" onClick={() => dialogRef.current?.close()}>
-            Cancelar
-          </button>
-          <button
-            type="button"
-            className={question?.danger ? "danger" : "primary"}
-            onClick={() => {
-              dialogRef.current?.close();
-              void question?.action();
-            }}
-          >
-            {question?.confirm}
-          </button>
-        </div>
-      </dialog>
+      {dialog}
     </section>
   );
 }

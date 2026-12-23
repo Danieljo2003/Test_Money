@@ -180,7 +180,15 @@ export default function Home() {
           positions={held ?? null}
           stops={stops}
           scan={scanBySymbol}
+          armed={bot.data?.armed ?? false}
+          marketOpen={scan.data?.market.is_open ?? false}
           onSelect={setChosenSymbol}
+          onChange={() => {
+            positions.refresh();
+            account.refresh();
+            bot.refresh();
+            trades.refresh();
+          }}
         />
       </div>
 

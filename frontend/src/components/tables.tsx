@@ -1,11 +1,14 @@
 "use client";
 
 import { useState } from "react";
+import { useQuestion } from "@/components/question";
 import {
+  post,
   usePolling,
   type ActivityEvent,
   type Mode,
-  type Position, type ScanEntry,
+  type Position,
+  type ScanEntry,
 } from "@/lib/api";
 import {
   moment,
@@ -21,19 +24,85 @@ export function Positions({
   positions,
   stops,
   scan,
+  armed,
+  marketOpen,
   onSelect,
+  onChange,
 }: {
   mode: Mode;
   positions: Position[] | null;
   stops: Map<string, number | null>;
   scan: Map<string, ScanEntry>;
+  armed: boolean;
+  marketOpen: boolean;
   onSelect: (symbol: string) => void;
+  onChange: () => void;
 }) {
+  const { ask, dialog } = useQuestion();
+  const [closing, setClosing] = useState<string[]>([]);
+  const [failure, setFailure] = useState("");
+  // Las criptomonedas se negocian a toda hora.
+  const closable = positions?.filter((item) => marketOpen || item.symbol.includes("/")) ?? [];
+
+  async function close(symbols: string[]) {
+    setClosing(symbols);
+    setFailure("");
+    try {
+      const { results } = await post<{
+        results: { symbol: string; ok: boolean; message: string }[];
+      }>("/api/positions/close", { confirmation: "CLOSE_POSITIONS", symbols });
+      setFailure(
+        results
+          .filter((item) => !item.ok)
+          .map((item) => item.message)
+          .join(" "),
+      );
+    } catch (caught) {
+      setFailure(caught instanceof Error ? caught.message : "No se pudo completar el cierre.");
+    } finally {
+      setClosing([]);
+      onChange();
+    }
+  }
+
+  function askToClose(items: Position[]) {
+    const result = items.reduce((sum, item) => sum + item.unrealized_pl, 0);
+    const [first] = items;
+    ask({
+      title: items.length > 1 ? `Cerrar las ${items.length} operaciones` : `Cerrar ${first.symbol}`,
+      body: `${items.length > 1 ? "Se cierran" : "Se cierra"} al precio de mercado y se cancelan su stop y su objetivo. Ahora ${items.length > 1 ? "suman" : "va en"} ${signedMoney(result)}; el resultado final puede variar un poco.${armed ? " El bot sigue encendido y puede abrir otras en la próxima vela. Si no quieres que lo haga, páusalo primero." : ""}`,
+      confirm: items.length > 1 ? "Cerrar todas" : "Cerrar operación",
+      danger: true,
+      action: () => close(items.map((item) => item.symbol)),
+    });
+  }
+
   return (
     <section className="panel">
       <div className="panel-head">
-        <h2>Posiciones abiertas</h2>
+        <div>
+          <h2>Posiciones abiertas</h2>
+          {!!positions?.length && !marketOpen && (
+            <p className="muted">Las acciones se pueden cerrar con el mercado abierto.</p>
+          )}
+        </div>
+        {closable.length > 1 && (
+          <button
+            type="button"
+            className="danger small"
+            disabled={closing.length > 0}
+            onClick={() => askToClose(closable)}
+          >
+            {closing.length > 1 ? "Cerrando…" : "Cerrar todas"}
+          </button>
+        )}
       </div>
+      {failure && (
+        <p className="alert" role="alert">
+          {failure}
+        </p>
+      )}
+      {dialog}
       {!positions?.length ? (
         <p className="empty">
           {positions ? "No tienes posiciones. Aparecerán aquí cuando el bot compre." : "Cargando posiciones…"}
@@ -49,6 +118,7 @@ export function Positions({
                 <th className="right">Entrada</th>
                 {mode === "trend" && <th className="right">Vende bajo</th>}
                 <th className="right">Stop</th>
+                <th aria-label="Cerrar" />
               </tr>
             </thead>
             <tbody>
@@ -84,6 +154,17 @@ export function Positions({
                       <td className="right">{exitLevel ? money(exitLevel) : "—"}</td>
                     )}
                     <td className="right">{stop ? money(stop) : "—"}</td>
+                    <td className="right">
+                      <button
+                        type="button"
+                        className="small"
+                        aria-label={`Cerrar ${position.symbol}`}
+                        disabled={closing.length > 0 || !closable.includes(position)}
+                        onClick={() => askToClose([position])}
+                      >
+                        {closing.includes(position.symbol) ? "Cerrando…" : "Cerrar"}
+                      </button>
+                    </td>
                   </tr>
                 );
               })}
@@ -100,7 +181,7 @@ const EVENT_LABELS: Record<ActivityEvent["kind"], string> = {
   sell: "Venta",
   stop: "Stop",
   blocked: "No operó",
-  exit_submitted: "Decidió vender",
+  exit_submitted: "Cierre",
 };
 const ORDER_STATUS: Record<string, string> = {
   filled: "ejecutada",
@@ -121,6 +202,7 @@ const EXIT_REASONS: Record<string, string> = {
   take_profit: "Llegó al objetivo.",
   session_end: "Cerró antes del fin de la sesión.",
   day_average_crossed: "Cruzó el promedio del día.",
+  manual_close: "La cerraste desde el panel.",
   strategy_exit: "Rompió el mínimo de 10 sesiones.",
 };
 
