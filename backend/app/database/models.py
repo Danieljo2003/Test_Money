@@ -47,11 +47,22 @@ class User(AuditMixin, Base):
 
 class TradingAccount(AuditMixin, Base):
     __tablename__ = "trading_accounts"
+    __table_args__ = (
+        UniqueConstraint("auth_user_id", "broker", name="uq_trading_account_user_broker"),
+        UniqueConstraint(
+            "broker",
+            "external_account_id",
+            name="uq_trading_account_broker_external_id",
+        ),
+    )
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
     user_id: Mapped[int | None] = mapped_column(ForeignKey("users.id"))
+    auth_user_id: Mapped[str | None] = mapped_column(String(128), index=True)
     broker: Mapped[str] = mapped_column(String(64), default="alpaca")
     external_account_id: Mapped[str | None] = mapped_column(String(128))
+    alpaca_api_key_encrypted: Mapped[str | None] = mapped_column(Text)
+    alpaca_secret_key_encrypted: Mapped[str | None] = mapped_column(Text)
     mode: Mapped[str] = mapped_column(String(16), default="paper")
     currency: Mapped[str] = mapped_column(String(8), default="USD")
     status: Mapped[str] = mapped_column(String(32), default="unknown")
@@ -167,6 +178,10 @@ class TradingSignal(Base):
     __tablename__ = "trading_signals"
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    trading_account_id: Mapped[int | None] = mapped_column(
+        ForeignKey("trading_accounts.id"),
+        index=True,
+    )
     strategy_id: Mapped[int | None] = mapped_column(ForeignKey("strategies.id"))
     symbol: Mapped[str] = mapped_column(String(24), index=True)
     direction: Mapped[str] = mapped_column(String(16))
@@ -211,6 +226,10 @@ class RiskEvent(Base):
     __tablename__ = "risk_events"
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    trading_account_id: Mapped[int | None] = mapped_column(
+        ForeignKey("trading_accounts.id"),
+        index=True,
+    )
     symbol: Mapped[str | None] = mapped_column(String(24), index=True)
     event_type: Mapped[str] = mapped_column(String(64))
     severity: Mapped[str] = mapped_column(String(24))
@@ -225,10 +244,18 @@ class RiskEvent(Base):
 
 class BotControl(Base):
     __tablename__ = "bot_controls"
+    __table_args__ = (
+        UniqueConstraint("trading_account_id", name="uq_bot_control_trading_account"),
+    )
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    trading_account_id: Mapped[int | None] = mapped_column(
+        ForeignKey("trading_accounts.id"),
+        index=True,
+    )
     emergency_stop: Mapped[bool] = mapped_column(Boolean, default=False)
     aggression_level: Mapped[int] = mapped_column(Integer, default=5, server_default="5")
+    mode: Mapped[str] = mapped_column(String(24), default="trend", server_default="trend")
     week_start_date: Mapped[date | None] = mapped_column(Date)
     week_start_equity: Mapped[Decimal | None] = mapped_column(Numeric(24, 8))
     high_watermark: Mapped[Decimal | None] = mapped_column(Numeric(24, 8))

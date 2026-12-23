@@ -109,7 +109,10 @@ def test_alpaca_news_client_filters_future_articles(mocker):
     assert request.symbols == "SPY"
 
 
-def test_news_api_returns_analysis_and_transparent_method(mocker):
+def test_news_api_returns_analysis_and_transparent_method(
+    mocker,
+    authenticated_api_headers,
+):
     mock_client = mocker.patch("app.main.AlpacaPaperClient")
     mock_save_news = mocker.patch("app.main.save_news_articles", return_value=0)
     mock_client.return_value.get_news.return_value = [
@@ -129,6 +132,7 @@ def test_news_api_returns_analysis_and_transparent_method(mocker):
         async with httpx.AsyncClient(
             transport=transport,
             base_url="http://test",
+            headers=authenticated_api_headers,
         ) as client:
             return await client.get("/api/news/SPY?days=3")
 

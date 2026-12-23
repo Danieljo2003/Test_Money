@@ -4,94 +4,217 @@ import {
   CandlestickSeries,
   ColorType,
   createChart,
+  createSeriesMarkers,
+  LineStyle,
+  type AutoscaleInfo,
+  type IChartApi,
+  type IPriceLine,
+  type ISeriesApi,
+  type ISeriesMarkersPluginApi,
+  type Time,
+  type UTCTimestamp,
 } from "lightweight-charts";
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useRef } from "react";
+import { usePolling, type Bar, type Mode, type Trade } from "@/lib/api";
+import { money, tradeLabel } from "@/lib/format";
 
-type Bar = {
-  timestamp: string;
-  open: number;
-  high: number;
-  low: number;
-  close: number;
-};
+const CANDLE_SECONDS = 300;
+const VISIBLE_CANDLES = 156;
+// Un nivel más lejano aplastaría las velas; se ve igual en la lista lateral.
+const MAX_LEVEL_DISTANCE = 0.06;
 
-const apiBase =
-  process.env.NEXT_PUBLIC_API_BASE_URL ?? "http://127.0.0.1:8000";
+/** La librería dibuja en UTC; se desplaza a la hora local de quien mira. */
+export function chartTime(value: string | number) {
+  const date = new Date(typeof value === "number" ? value * 1000 : value);
+  return (date.getTime() / 1000 - date.getTimezoneOffset() * 60) as UTCTimestamp;
+}
 
-export function MarketChart({ symbol }: { symbol: string }) {
+export const chartOptions = {
+  autoSize: true,
+  layout: {
+    background: { type: ColorType.Solid, color: "transparent" },
+    textColor: "#94a0b0",
+    attributionLogo: false,
+  },
+  grid: {
+    vertLines: { visible: false },
+    horzLines: { color: "#1e2630" },
+  },
+  rightPriceScale: { borderVisible: false },
+  timeScale: { borderColor: "#27313d", timeVisible: true, secondsVisible: false },
+  crosshair: {
+    vertLine: { color: "#5d6a7a", labelBackgroundColor: "#2b3644" },
+    horzLine: { color: "#5d6a7a", labelBackgroundColor: "#2b3644" },
+  },
+  localization: { locale: "es" },
+} as const;
+
+export function MarketChart({
+  mode,
+  symbol,
+  averageEntry,
+  entryLevel,
+  exitLevel,
+  dayAverage,
+  stop,
+  trades,
+}: {
+  mode: Mode;
+  symbol: string;
+  averageEntry?: number;
+  entryLevel?: number;
+  exitLevel?: number;
+  dayAverage?: number;
+  stop?: number | null;
+  trades: Trade[];
+}) {
   const containerRef = useRef<HTMLDivElement>(null);
-  const [status, setStatus] = useState("Cargando velas IEX…");
+  const chartRef = useRef<IChartApi | null>(null);
+  const seriesRef = useRef<ISeriesApi<"Candlestick"> | null>(null);
+  const markersRef = useRef<ISeriesMarkersPluginApi<Time> | null>(null);
+  const linesRef = useRef<IPriceLine[]>([]);
+  const shownSymbol = useRef("");
+  const { data, error } = usePolling<{ bars: Bar[] }>(
+    `/api/market-data/${symbol}/bars?timeframe=5Min&days=14&regular_hours=true`,
+    30_000,
+  );
 
   useEffect(() => {
-    const element = containerRef.current;
-    if (!element) return;
-
-    const chart = createChart(element, {
-      width: element.clientWidth,
-      height: 330,
-      layout: {
-        background: { type: ColorType.Solid, color: "#10141d" },
-        textColor: "#8993a5",
-        attributionLogo: false,
-      },
-      grid: {
-        vertLines: { color: "#1d2430" },
-        horzLines: { color: "#1d2430" },
-      },
-      rightPriceScale: { borderColor: "#293140" },
-      timeScale: { borderColor: "#293140", timeVisible: true },
-      crosshair: { vertLine: { color: "#5c687d" }, horzLine: { color: "#5c687d" } },
-    });
+    if (!containerRef.current) return;
+    const chart = createChart(containerRef.current, chartOptions);
     const series = chart.addSeries(CandlestickSeries, {
-      upColor: "#3dd6a2",
-      downColor: "#ff6b78",
+      upColor: "#2fbf8f",
+      downColor: "#eb6263",
       borderVisible: false,
-      wickUpColor: "#3dd6a2",
-      wickDownColor: "#ff6b78",
+      wickUpColor: "#2fbf8f",
+      wickDownColor: "#eb6263",
     });
-    const resizeObserver = new ResizeObserver(() => {
-      chart.applyOptions({ width: element.clientWidth });
-    });
-    resizeObserver.observe(element);
-    const controller = new AbortController();
-
-    async function loadBars() {
-      try {
-        const response = await fetch(
-          `${apiBase}/api/market-data/${symbol}/bars?timeframe=1Day&days=365`,
-          { signal: controller.signal, cache: "no-store" },
-        );
-        if (!response.ok) throw new Error(`API devolvió HTTP ${response.status}`);
-        const payload = (await response.json()) as { bars: Bar[]; feed: string };
-        series.setData(
-          payload.bars.map((bar) => ({
-            time: bar.timestamp.slice(0, 10),
-            open: bar.open,
-            high: bar.high,
-            low: bar.low,
-            close: bar.close,
-          })),
-        );
-        chart.timeScale().fitContent();
-        setStatus(`${payload.bars.length} barras · ${payload.feed.toUpperCase()}`);
-      } catch (error) {
-        if (error instanceof DOMException && error.name === "AbortError") return;
-        setStatus(error instanceof Error ? error.message : "Error al cargar el gráfico");
-      }
-    }
-
-    void loadBars();
+    chartRef.current = chart;
+    seriesRef.current = series;
+    markersRef.current = createSeriesMarkers(series, []);
     return () => {
-      controller.abort();
-      resizeObserver.disconnect();
       chart.remove();
+      chartRef.current = null;
+      seriesRef.current = null;
+      markersRef.current = null;
+      linesRef.current = [];
+      shownSymbol.current = "";
     };
-  }, [symbol]);
+  }, []);
+
+  useEffect(() => {
+    const bars = data?.bars ?? [];
+    seriesRef.current?.setData(
+      bars.map((bar) => ({
+        time: chartTime(bar.timestamp),
+        open: bar.open,
+        high: bar.high,
+        low: bar.low,
+        close: bar.close,
+      })),
+    );
+    const first = bars[0];
+    markersRef.current?.setMarkers(
+      trades
+        .filter(
+          (trade) =>
+            trade.symbol === symbol &&
+            first &&
+            Date.parse(trade.filled_at) >= Date.parse(first.timestamp),
+        )
+        .map((trade) => {
+          const seconds = Date.parse(trade.filled_at) / 1000;
+          const isBuy = trade.side === "buy";
+          return {
+            time: chartTime(seconds - (seconds % CANDLE_SECONDS)),
+            position: isBuy ? ("belowBar" as const) : ("aboveBar" as const),
+            shape: isBuy ? ("arrowUp" as const) : ("arrowDown" as const),
+            color: isBuy ? "#338ced" : "#e76624",
+            text: `${tradeLabel(trade)} ${money(trade.price)}`,
+          };
+        })
+        .sort((a, b) => a.time - b.time),
+    );
+    // Solo se reencuadra al cambiar de acción, para no mover el zoom elegido.
+    if (bars.length && shownSymbol.current !== symbol) {
+      shownSymbol.current = symbol;
+      chartRef.current?.timeScale().setVisibleLogicalRange({
+        from: bars.length - VISIBLE_CANDLES,
+        to: bars.length + 4,
+      });
+    }
+  }, [data, symbol, trades]);
+
+  useEffect(() => {
+    const series = seriesRef.current;
+    if (!series) return;
+    for (const line of linesRef.current) series.removePriceLine(line);
+    const isTrend = mode === "trend";
+    const levels = [
+      averageEntry
+        ? { title: "Tu entrada", price: averageEntry, color: "#94a0b0" }
+        : {
+            title: isTrend ? "Compra sobre" : "Sube sobre",
+            price: entryLevel,
+            color: "#338ced",
+          },
+      isTrend
+        ? { title: "Vende bajo", price: exitLevel, color: "#e76624" }
+        : {
+            title: "Baja bajo",
+            price: averageEntry ? undefined : exitLevel,
+            color: "#e76624",
+          },
+      { title: "Promedio del día", price: dayAverage, color: "#d28e05" },
+      { title: "Stop", price: stop, color: "#eb6263" },
+    ];
+    linesRef.current = levels.flatMap(({ title, price, color }) =>
+      price
+        ? series.createPriceLine({
+            price,
+            color,
+            title,
+            lineWidth: 1,
+            lineStyle: LineStyle.Dashed,
+            axisLabelVisible: true,
+          })
+        : [],
+    );
+    const prices = levels.flatMap(({ price }) => price || []);
+    series.applyOptions({
+      autoscaleInfoProvider: (original: () => AutoscaleInfo | null) => {
+        const info = original();
+        if (!info?.priceRange) return info;
+        const { minValue, maxValue } = info.priceRange;
+        const near = prices.filter(
+          (price) =>
+            price > minValue * (1 - MAX_LEVEL_DISTANCE) &&
+            price < maxValue * (1 + MAX_LEVEL_DISTANCE),
+        );
+        return {
+          ...info,
+          priceRange: {
+            minValue: Math.min(minValue, ...near),
+            maxValue: Math.max(maxValue, ...near),
+          },
+        };
+      },
+    });
+  }, [mode, averageEntry, entryLevel, exitLevel, dayAverage, stop]);
 
   return (
-    <div>
-      <div className="chart-frame" ref={containerRef} />
-      <div className="chart-status">{status}</div>
+    <div className="chart-frame market">
+      <div
+        className="chart-canvas"
+        ref={containerRef}
+        role="img"
+        aria-label={`Velas de 5 minutos de ${symbol}`}
+      />
+      {!data?.bars.length && (
+        <p className="chart-message">
+          {error || (data ? "No hay velas recientes." : "Cargando velas…")}
+        </p>
+      )}
     </div>
   );
 }

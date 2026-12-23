@@ -146,6 +146,7 @@ def test_historical_bars_use_iex_and_return_readable_data(mocker):
     result = client.get_historical_bars("spy", timeframe="5Min", days=7)
 
     request = mock_data_client.return_value.get_stock_bars.call_args.args[0]
+    assert request.adjustment.value == "all"
     assert request.feed.value == "iex"
     assert result["feed"] == "iex"
     assert result["bar_count"] == 1
@@ -450,7 +451,7 @@ def test_recent_order_query_requests_all_statuses(mocker):
     assert orders[0]["client_order_id"] == "pb-spy-test"
 
 
-def test_market_data_api_returns_feed_and_bars(mocker):
+def test_market_data_api_returns_feed_and_bars(mocker, authenticated_api_headers):
     mock_client = mocker.patch("app.main.AlpacaPaperClient")
     mock_client.return_value.get_historical_bars.return_value = {
         "symbol": "SPY",
@@ -466,6 +467,7 @@ def test_market_data_api_returns_feed_and_bars(mocker):
         async with httpx.AsyncClient(
             transport=transport,
             base_url="http://test",
+            headers=authenticated_api_headers,
         ) as client:
             return await client.get("/api/market-data/SPY/bars?days=7")
 
@@ -481,7 +483,7 @@ def test_market_data_api_returns_feed_and_bars(mocker):
     )
 
 
-def test_positions_api_returns_paper_positions(mocker):
+def test_positions_api_returns_paper_positions(mocker, authenticated_api_headers):
     mock_client = mocker.patch("app.main.AlpacaPaperClient")
     mock_client.return_value.get_positions.return_value = [
         {"symbol": "SPY", "quantity": 2}
@@ -492,6 +494,7 @@ def test_positions_api_returns_paper_positions(mocker):
         async with httpx.AsyncClient(
             transport=transport,
             base_url="http://test",
+            headers=authenticated_api_headers,
         ) as client:
             return await client.get("/api/positions")
 
@@ -504,7 +507,10 @@ def test_positions_api_returns_paper_positions(mocker):
     }
 
 
-def test_crypto_scanner_api_returns_read_only_signals(mocker):
+def test_crypto_scanner_api_returns_read_only_signals(
+    mocker,
+    authenticated_api_headers,
+):
     mock_client = mocker.patch("app.main.AlpacaPaperClient")
     mock_client.return_value.get_crypto_assets.return_value = [
         {"symbol": symbol, "tradable": True}
@@ -544,6 +550,7 @@ def test_crypto_scanner_api_returns_read_only_signals(mocker):
         async with httpx.AsyncClient(
             transport=transport,
             base_url="http://test",
+            headers=authenticated_api_headers,
         ) as client:
             return await client.get("/api/crypto/scan")
 
@@ -559,7 +566,10 @@ def test_crypto_scanner_api_returns_read_only_signals(mocker):
     mock_client.return_value.submit_protected_market_order.assert_not_called()
 
 
-def test_crypto_backtest_api_is_read_only_and_uses_pair_precision(mocker):
+def test_crypto_backtest_api_is_read_only_and_uses_pair_precision(
+    mocker,
+    authenticated_api_headers,
+):
     mock_client = mocker.patch("app.main.AlpacaPaperClient")
     today = datetime.now(timezone.utc).replace(
         hour=0,
@@ -607,6 +617,7 @@ def test_crypto_backtest_api_is_read_only_and_uses_pair_precision(mocker):
         async with httpx.AsyncClient(
             transport=transport,
             base_url="http://test",
+            headers=authenticated_api_headers,
         ) as client:
             return await client.get(
                 "/api/crypto/backtest?symbol=BTC%2FUSD&days=730&risk_per_trade=0.01"
@@ -768,3 +779,58 @@ def test_equity_bracket_protection_survives_the_market_close(mocker):
     request = mock_trading_client.return_value.submit_order.call_args.args[0]
     assert request.order_class.value == "bracket"
     assert request.time_in_force.value == "gtc"
+
+
+def test_equity_stop_order_is_a_gtc_sell(mocker):
+    mock_trading_client = patch_paper_trading_client(mocker)
+    mock_trading_client.return_value.submit_order.return_value = SimpleNamespace(
+        id="stop-1", client_order_id="pb-stop-1", status="new", qty="10"
+    )
+    client = AlpacaPaperClient(valid_settings())
+    client.submit_equity_stop_order(
+        symbol="AAPL", quantity=10, stop_price=95.123, client_order_id="pb-stop-1"
+    )
+
+    request = mock_trading_client.return_value.submit_order.call_args.args[0]
+    assert request.type.value == "stop"
+    assert request.side.value == "sell"
+    assert request.time_in_force.value == "gtc"
+    assert request.stop_price == 95.12
+    with pytest.raises(ValueError, match="no permitido"):
+        client.submit_equity_stop_order(
+            symbol="TSLA", quantity=1, stop_price=1, client_order_id="x"
+        )
+
+
+def test_bracket_exits_are_released_only_when_both_legs_finished(mocker):
+    client = AlpacaPaperClient.__new__(AlpacaPaperClient)
+    client._client = mocker.Mock()
+    mocker.patch.object(client, "verify_paper_environment")
+    legs = [
+        SimpleNamespace(id="target", status="new"),
+        SimpleNamespace(id="stop", status="held"),
+    ]
+    client._client.get_order_by_id.return_value = SimpleNamespace(legs=legs)
+
+    assert client.cancel_bracket_exits("parent") is False
+    assert client._client.cancel_order_by_id.call_count == 2
+
+    legs[0].status = legs[1].status = "canceled"
+    assert client.cancel_bracket_exits("parent") is True
+    assert client._client.cancel_order_by_id.call_count == 2
+
+
+@pytest.mark.parametrize(
+    ("stop_status", "expected"), [("held", True), ("new", True), ("canceled", False)]
+)
+def test_live_stop_ignores_the_target(mocker, stop_status, expected):
+    client = AlpacaPaperClient.__new__(AlpacaPaperClient)
+    client._client = mocker.Mock()
+    mocker.patch.object(client, "verify_paper_environment")
+    client._client.get_order_by_id.return_value = SimpleNamespace(
+        legs=[
+            SimpleNamespace(id="target", status="new", stop_price=None),
+            SimpleNamespace(id="stop", status=stop_status, stop_price="99.5"),
+        ]
+    )
+    assert client.has_live_stop("parent") is expected

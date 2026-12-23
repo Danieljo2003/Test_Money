@@ -2,8 +2,8 @@ import type { Metadata } from "next";
 import "./globals.css";
 
 export const metadata: Metadata = {
-  title: "AI Trading Bot | Paper Trading",
-  description: "Panel de análisis y simulación de trading algorítmico.",
+  title: "Test Money | Bot Paper",
+  description: "Panel del bot de trading en velas de 5 minutos con dinero simulado.",
 };
 
 export default function RootLayout({ children }: LayoutProps<"/">) {

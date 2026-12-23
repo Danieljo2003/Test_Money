@@ -10,15 +10,18 @@ from pydantic import ValidationError
 
 from app.brokers.alpaca.client import AlpacaConnectionError
 from app.brokers.alpaca.paper_trading import (
+    INTRADAY_STRATEGIES,
     RISK_PER_TRADE_BY_LEVEL,
     PaperBotError,
     PaperTradingBot,
+    PendingExit,
     RiskState,
 )
 from app.core.config import Settings
 from app.database.base import Base
-from app.database.models import Order, TradingSignal
+from app.database.models import Order, RiskEvent, TradingSignal
 from app.main import AggressionLevelRequest
+from app.strategies.profit_protection import ProtectionRules
 
 
 class FakePaperClient:
@@ -32,6 +35,12 @@ class FakePaperClient:
         self.open_orders = []
         self.positions = []
         self.stop_orders = []
+        self.clock_open = False
+        self.time_to_close = timedelta(hours=3)
+        self.bracket_orders = []
+        self.canceled_brackets = []
+        self.bracket_released = True
+        self.stop_is_live = True
 
     def verify_paper_environment(self):
         return None
@@ -55,15 +64,18 @@ class FakePaperClient:
         return []
 
     def get_positions(self):
-        return self.positions
+        return list(self.positions)
 
     def get_open_orders(self):
-        return self.open_orders
+        return list(self.open_orders)
 
     def cancel_order(self, order_id):
         self.open_orders = [
             order for order in self.open_orders if order["id"] != order_id
         ]
+
+    def submit_equity_stop_order(self, **order):
+        return self.submit_crypto_stop_limit_order(**order)
 
     def submit_crypto_stop_limit_order(self, **order):
         self.stop_orders.append(order)
@@ -77,7 +89,25 @@ class FakePaperClient:
         return []
 
     def get_market_clock(self):
-        return {"is_open": False}
+        return {
+            "is_open": self.clock_open,
+            "next_close": (datetime.now(timezone.utc) + self.time_to_close).isoformat(),
+        }
+
+    def submit_protected_market_order(self, **order):
+        self.bracket_orders.append(order)
+        return {
+            "id": f"bracket-{len(self.bracket_orders)}",
+            "client_order_id": order["client_order_id"],
+            "status": "accepted",
+        }
+
+    def has_live_stop(self, order_id):
+        return self.stop_is_live
+
+    def cancel_bracket_exits(self, order_id):
+        self.canceled_brackets.append(order_id)
+        return self.bracket_released
 
     def get_crypto_historical_bars(self, symbol, timeframe="1Hour", days=30):
         self.crypto_bar_requests.append((symbol, timeframe, days))
@@ -95,7 +125,7 @@ class FakePaperClient:
     def submit_market_order(self, **order):
         self.submitted_orders.append(order)
         return {
-            "id": "broker-market-order",
+            "id": f"broker-market-order-{len(self.submitted_orders)}",
             "client_order_id": order["client_order_id"],
             "status": "filled",
             "symbol": order["symbol"],
@@ -279,11 +309,15 @@ def test_crypto_entry_uses_fractional_quantity_and_paper_market_order(tmp_path, 
     bot.close()
 
 
-def test_crypto_cycle_runs_when_equity_market_is_closed(tmp_path):
+def test_crypto_cycle_runs_only_when_enabled(tmp_path):
     bot = create_test_bot(tmp_path)
     bot._active_crypto_symbols = ("BTC/USD",)
     bot._armed.set()
 
+    bot._run_cycle()
+    assert bot._client.crypto_bar_requests == []
+
+    bot._settings.crypto_entries_enabled = True
     bot._run_cycle()
 
     assert bot._client.get_market_clock()["is_open"] is False
@@ -373,6 +407,7 @@ def test_crypto_position_is_closed_locally_when_stop_is_hit(tmp_path, mocker):
     )
     with Session(bot._engine) as session:
         signal = TradingSignal(
+            trading_account_id=bot._trading_account_id,
             symbol="BTC/USD",
             direction="long",
             status="managed_position",
@@ -416,6 +451,7 @@ def test_crypto_position_is_closed_locally_when_stop_is_hit(tmp_path, mocker):
 def add_signal(bot, status="managed_position", symbol="BTC/USD"):
     with Session(bot._engine) as session:
         signal = TradingSignal(
+            trading_account_id=bot._trading_account_id,
             symbol=symbol,
             direction="long",
             status=status,
@@ -431,6 +467,7 @@ def add_signal(bot, status="managed_position", symbol="BTC/USD"):
 def add_order(bot, signal_id, order_type, status, age=timedelta(0)):
     with Session(bot._engine) as session:
         order = Order(
+            trading_account_id=bot._trading_account_id,
             signal_id=signal_id,
             client_order_id=f"{order_type}-{status}-{signal_id}",
             symbol="BTC/USD",
@@ -623,7 +660,7 @@ def test_equity_entries_are_disabled_by_default(tmp_path, mocker):
     bot = create_test_bot(tmp_path)
     bot._active_symbols = ("SPY",)
     bot._armed.set()
-    mocker.patch.object(bot._client, "get_market_clock", return_value={"is_open": True})
+    bot._client.clock_open = True
     process = mocker.patch.object(bot, "_process_symbol")
     bot._run_cycle()
     process.assert_not_called()
@@ -632,3 +669,989 @@ def test_equity_entries_are_disabled_by_default(tmp_path, mocker):
     bot._run_cycle()
     process.assert_called_once()
     bot.close()
+
+
+BREAKOUT_SIGNAL = {
+    "direction": "long",
+    "reason": "Ruptura de prueba.",
+    "entry_price": 100.0,
+    "stop_loss": 94.0,
+    "take_profit": None,
+}
+
+
+@pytest.fixture
+def breakout_bot(tmp_path, mocker):
+    bot = create_test_bot(tmp_path)
+    now = datetime.now(timezone.utc)
+    bot._client.clock_open = True
+    bot._client.equity_latest_trade = {"price": 101.0, "timestamp": now.isoformat()}
+    bot._active_symbols = ("AAPL", "AMD", "AMZN", "GOOGL", "META", "MSFT")
+    bot._armed.set()
+    # AMD es la ruptura más fuerte y AAPL la más débil.
+    strength = {"AMD": 6, "MSFT": 5, "META": 4, "AMZN": 3, "GOOGL": 2, "AAPL": 1}
+    load = mocker.patch.object(
+        bot,
+        "_load_breakout_signal",
+        side_effect=lambda symbol, now: (
+            {**BREAKOUT_SIGNAL, "strength": 1 + strength[symbol] / 1000},
+            now - timedelta(minutes=5),
+        ),
+    )
+    yield bot, load
+    bot.close()
+
+
+def test_breakouts_buy_the_five_strongest_with_twenty_percent_each(breakout_bot):
+    bot, _ = breakout_bot
+    bot._run_cycle()
+
+    orders = bot._client.submitted_orders
+    assert [order["symbol"] for order in orders] == [
+        "AMD",
+        "MSFT",
+        "META",
+        "AMZN",
+        "GOOGL",
+    ]
+    assert all(order["side"] == "buy" for order in orders)
+    assert sum(order["quantity"] * 101 for order in orders) <= 100_000
+    assert orders[0]["quantity"] == int(20_000 / 101)
+    with Session(bot._engine) as session:
+        signal = session.query(TradingSignal).filter_by(symbol="AMD").one()
+        assert float(signal.stop_loss) == 95.0
+        assert signal.take_profit is None
+
+
+@pytest.mark.parametrize("reason", ["disabled", "stale", "closed"])
+def test_breakouts_do_not_buy_outside_their_conditions(breakout_bot, reason):
+    bot, load = breakout_bot
+    if reason == "disabled":
+        bot._settings.equity_breakout_enabled = False
+    elif reason == "stale":
+        load.side_effect = lambda symbol, now: (
+            {**BREAKOUT_SIGNAL, "strength": 1.01},
+            now - timedelta(minutes=30),
+        )
+    else:
+        bot._client.clock_open = False
+    bot._run_cycle()
+
+    assert bot._client.submitted_orders == []
+
+
+def test_breakout_is_protected_at_the_broker_and_sold_on_exit(breakout_bot, mocker):
+    bot, load = breakout_bot
+    bot._active_symbols = ("AAPL",)
+    bot._run_cycle()
+    bot._client.positions = [
+        {
+            "symbol": "AAPL",
+            "quantity": 198.0,
+            "side": "long",
+            "average_entry_price": 101.0,
+            "market_value": 19_998.0,
+        }
+    ]
+    entry = bot._client.submitted_orders[0]
+    mocker.patch.object(
+        bot._client,
+        "get_recent_orders",
+        return_value=[
+            {
+                "id": "broker-market-order-1",
+                "client_order_id": entry["client_order_id"],
+                "symbol": "AAPL",
+                "status": "filled",
+            }
+        ],
+    )
+    bot._run_cycle()
+
+    assert bot._client.stop_orders[0]["stop_price"] == 95.0
+    assert bot._client.stop_orders[0]["quantity"] == 198
+    assert len(bot._client.submitted_orders) == 1
+
+    bot._client.open_orders = [
+        {
+            "id": "stop-1",
+            "client_order_id": bot._client.stop_orders[0]["client_order_id"],
+            "symbol": "AAPL",
+            "status": "new",
+        }
+    ]
+    load.side_effect = lambda symbol, now: ({"direction": "exit"}, now)
+    bot._run_cycle()
+
+    assert bot._client.open_orders == []
+    assert bot._client.submitted_orders[1]["side"] == "sell"
+    assert bot._client.submitted_orders[1]["quantity"] == 198
+
+
+def test_breakout_positions_do_not_use_the_crypto_limits(breakout_bot, mocker):
+    bot, _ = breakout_bot
+    bot._settings.equity_breakout_enabled = False
+    bot._settings.crypto_entries_enabled = True
+    bot._active_crypto_symbols = ("BTC/USD",)
+    add_signal(bot, symbol="AAPL")
+    with Session(bot._engine) as session:
+        session.query(TradingSignal).one().rationale = "Ruptura de 5 minutos: prueba"
+        session.commit()
+    bot._client.positions = [
+        {
+            "symbol": "AAPL",
+            "quantity": 10.0,
+            "side": "long",
+            "average_entry_price": 100.0,
+            "market_value": 60_000.0,
+        }
+    ]
+    crypto = mocker.patch.object(bot, "_process_crypto_symbol")
+    bot._run_cycle()
+
+    assert crypto.call_args.kwargs["positions"] == []
+
+
+def test_stop_follows_a_stock_split():
+    signal = {"entry_price": 1000.0, "stop_loss": 900.0}
+
+    adjusted = PaperTradingBot._adjust_stop_for_split(
+        signal, {"average_entry_price": 100.0}
+    )
+
+    assert adjusted["stop_loss"] == pytest.approx(90.0)
+    assert (
+        PaperTradingBot._adjust_stop_for_split(
+            signal, {"average_entry_price": 1001.0}
+        )
+        == signal
+    )
+
+
+def test_sixth_breakout_waits_for_a_free_slot(breakout_bot):
+    bot, load = breakout_bot
+    for symbol in ("AMD", "MSFT", "META", "AMZN", "GOOGL"):
+        signal_id = add_signal(bot, symbol=symbol)
+        with Session(bot._engine) as session:
+            signal = session.get(TradingSignal, signal_id)
+            signal.rationale = "Ruptura de 5 minutos: prueba"
+            session.commit()
+    positions = [
+        {"symbol": symbol, "market_value": 0.0}
+        for symbol in ("AMD", "MSFT", "META", "AMZN", "GOOGL")
+    ]
+
+    bought = bot._process_equity_breakouts(
+        account=bot._client.get_account_snapshot(),
+        positions=positions,
+        open_orders=[],
+        risk_state=RiskState(0.0, 100_000.0, False, 5),
+        now=datetime.now(timezone.utc),
+    )
+
+    assert bought == 0
+    load.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    ("moment", "expected"),
+    [((14, 35, 10), 300), ((14, 35, 9), 1), ((14, 37, 10), 180)],
+)
+def test_cycles_follow_the_candle_close(moment, expected):
+    now = datetime(2026, 12, 23, *moment, tzinfo=timezone.utc)
+    assert PaperTradingBot._seconds_until_next_cycle(now) == expected
+
+
+def test_activity_lists_orders_and_decisions_from_newest(breakout_bot):
+    bot, _ = breakout_bot
+    bot._active_symbols = ("AAPL",)
+    bot._run_cycle()
+    bot._log_decision(symbol="AAPL", decision="blocked", reason="Límite de prueba.")
+    with Session(bot._engine) as session:
+        event = session.query(RiskEvent).filter_by(decision="blocked").one()
+        event.created_at = datetime.now(timezone.utc) + timedelta(minutes=1)
+        session.commit()
+
+    activity = bot.activity()
+
+    assert [item["kind"] for item in activity] == ["blocked", "buy"]
+    assert activity[0]["text"] == "Límite de prueba."
+
+
+IMPULSE = {
+    "long": {
+        "direction": "long",
+        "reason": "Sube.",
+        "entry_price": 100.0,
+        "stop_loss": 99.0,
+        "take_profit": 102.0,
+        "strength": 1.5,
+        "close": 100.0,
+        "day_average": 99.5,
+    },
+    "short": {
+        "direction": "short",
+        "reason": "Baja.",
+        "entry_price": 100.0,
+        "stop_loss": 101.0,
+        "take_profit": 98.0,
+        "strength": 1.2,
+        "close": 100.0,
+        "day_average": 100.5,
+    },
+}
+
+
+@pytest.fixture
+def intraday_bot(tmp_path, mocker):
+    bot = create_test_bot(tmp_path)
+    now = datetime.now(timezone.utc)
+    asyncio.run(bot.set_mode("long_short"))
+    bot._client.clock_open = True
+    bot._client.equity_latest_trade = {"price": 101.0, "timestamp": now.isoformat()}
+    bot._active_symbols = ("AAPL", "TSLA")
+    bot._shortable_symbols = frozenset({"TSLA"})
+    bot._armed.set()
+    # La señal nació hace un instante, para que la fecha de Nueva York coincida.
+    signals = {"AAPL": IMPULSE["long"], "TSLA": IMPULSE["short"]}
+    mocker.patch.object(
+        bot,
+        "_load_intraday_signal",
+        side_effect=lambda strategy, symbol, moment: (
+            signals[symbol],
+            datetime.now(timezone.utc) - timedelta(minutes=5),
+        ),
+    )
+    yield bot, signals
+    bot.close()
+
+
+def nasdaq_moves(bot, mocker, direction, minutes_late=0):
+    """La última vela de QQQ es la misma que la de las señales de prueba."""
+    bar_time = datetime.now(timezone.utc) - timedelta(minutes=5)
+    mocker.patch.object(
+        bot,
+        "_load_intraday_signal",
+        side_effect=lambda strategy, symbol, moment: (
+            IMPULSE["long" if symbol == "AAPL" else "short"],
+            bar_time,
+        ),
+    )
+    close = {"long": 101.0, "short": 99.0, "none": 100.0}[direction]
+    latest = bar_time - timedelta(minutes=minutes_late)
+    mocker.patch(
+        "app.brokers.alpaca.paper_trading.completed_intraday_bars",
+        return_value=[
+            {"timestamp": (latest - timedelta(minutes=5)).isoformat(), "close": 100.0},
+            {"timestamp": latest.isoformat(), "close": close},
+        ],
+    )
+
+
+def hold_short(bot, mocker):
+    entry = bot._client.bracket_orders[-1]
+    index = len(bot._client.bracket_orders)
+    bot._client.positions = [
+        {
+            "symbol": "TSLA",
+            "quantity": -float(entry["quantity"]),
+            "side": "short",
+            "average_entry_price": 101.0,
+            "market_value": -101.0 * entry["quantity"],
+        }
+    ]
+    # Así se ven en Alpaca el stop y el objetivo mientras la posición vive.
+    bot._client.open_orders = [
+        {"id": "leg-1", "client_order_id": "a1b2", "symbol": "TSLA", "status": "new"}
+    ]
+    mocker.patch.object(
+        bot._client,
+        "get_recent_orders",
+        return_value=[
+            {
+                "id": f"bracket-{index}",
+                "client_order_id": entry["client_order_id"],
+                "symbol": "TSLA",
+                "status": "filled",
+            }
+        ],
+    )
+    return entry
+
+
+def test_mode_persists_and_only_changes_while_paused(tmp_path):
+    bot = create_test_bot(tmp_path)
+    assert bot.status()["mode"] == "trend"
+    assert asyncio.run(bot.set_mode("long_short"))["mode"] == "long_short"
+
+    other = PaperTradingBot(bot._settings, FakePaperClient())
+    assert other.status()["mode"] == "long_short"
+    other.close()
+
+    with pytest.raises(ValueError):
+        asyncio.run(bot.set_mode("futures"))
+    bot._armed.set()
+    with pytest.raises(PaperBotError):
+        asyncio.run(bot.set_mode("trend"))
+    bot.close()
+
+
+def test_intraday_mode_bets_on_both_sides_with_stop_and_target(intraday_bot, mocker):
+    bot, _ = intraday_bot
+    breakouts = mocker.patch.object(bot, "_process_equity_breakouts")
+    bot._run_cycle()
+
+    long, short = bot._client.bracket_orders
+    assert (long["symbol"], long["side"]) == ("AAPL", "long")
+    assert (long["stop_loss"], long["take_profit"]) == (100.0, 103.0)
+    assert (short["symbol"], short["side"]) == ("TSLA", "short")
+    assert (short["stop_loss"], short["take_profit"]) == (102.0, 99.0)
+    assert long["quantity"] == short["quantity"] == int(20_000 / 101)
+    breakouts.assert_not_called()
+
+
+@pytest.mark.parametrize("reason", ["not_shortable", "near_close", "trend_mode"])
+def test_shorts_need_their_conditions(intraday_bot, mocker, reason):
+    bot, _ = intraday_bot
+    bot._active_symbols = ("TSLA",)
+    if reason == "not_shortable":
+        bot._shortable_symbols = frozenset()
+    elif reason == "near_close":
+        bot._client.time_to_close = timedelta(minutes=40)
+    else:
+        bot._persist_mode("trend")
+        mocker.patch.object(bot, "_process_equity_breakouts", return_value=0)
+    bot._run_cycle()
+
+    assert bot._client.bracket_orders == []
+
+
+def test_short_stays_open_until_the_price_crosses_the_day_average(intraday_bot, mocker):
+    bot, signals = intraday_bot
+    bot._active_symbols = ("TSLA",)
+    bot._run_cycle()
+    entry = hold_short(bot, mocker)
+    # La vela siguiente a la de entrada.
+    with Session(bot._engine) as session:
+        session.query(TradingSignal).one().data_timestamp -= timedelta(seconds=30)
+        session.commit()
+
+    bot._run_cycle()
+    assert bot._client.submitted_orders == []
+
+    signals["TSLA"] = {**IMPULSE["short"], "close": 101.0}
+    bot._client.bracket_released = False
+    mocker.patch("app.brokers.alpaca.paper_trading.time_module.sleep")
+    bot._run_cycle()
+    assert bot._client.submitted_orders == []
+
+    bot._client.bracket_released = True
+    bot._run_cycle()
+    order = bot._client.submitted_orders[0]
+    assert (order["side"], order["quantity"]) == ("buy", entry["quantity"])
+    assert bot._client.canceled_brackets[-1] == "bracket-1"
+
+
+@pytest.mark.parametrize("armed", [True, False])
+def test_manual_close_buys_back_a_short_without_leaving_its_stop(
+    intraday_bot, mocker, armed
+):
+    bot, _ = intraday_bot
+    bot._active_symbols = ("TSLA",)
+    bot._run_cycle()
+    entry = hold_short(bot, mocker)
+    mocker.patch("app.brokers.alpaca.paper_trading.time_module.sleep")
+    mocker.patch("app.brokers.alpaca.paper_trading.INITIAL_SYMBOLS", {"TSLA"})
+    if not armed:
+        bot._armed.clear()
+
+    results = bot.close_positions(["TSLA"])
+
+    assert results[0]["ok"] is True
+    order = bot._client.submitted_orders[0]
+    assert (order["side"], order["quantity"]) == ("buy", entry["quantity"])
+    assert bot._client.canceled_brackets
+    assert bot._client.open_orders == []
+    with Session(bot._engine) as session:
+        assert session.query(TradingSignal).one().status == "closed"
+
+
+@pytest.mark.parametrize("reason", ["market_closed", "stop_not_released"])
+def test_manual_close_does_not_sell_when_it_is_not_safe(intraday_bot, mocker, reason):
+    bot, _ = intraday_bot
+    bot._active_symbols = ("TSLA",)
+    bot._run_cycle()
+    hold_short(bot, mocker)
+    mocker.patch("app.brokers.alpaca.paper_trading.time_module.sleep")
+    mocker.patch("app.brokers.alpaca.paper_trading.INITIAL_SYMBOLS", {"TSLA"})
+    if reason == "market_closed":
+        bot._client.clock_open = False
+    else:
+        bot._client.bracket_released = False
+
+    results = bot.close_positions(["TSLA"])
+
+    assert results[0]["ok"] is False
+    assert bot._client.submitted_orders == []
+    # Con el mercado cerrado el stop no se toca.
+    assert bool(bot._client.canceled_brackets) is (reason == "stop_not_released")
+
+
+def test_closing_all_continues_after_one_failure(intraday_bot, mocker):
+    bot, _ = intraday_bot
+    mocker.patch("app.brokers.alpaca.paper_trading.time_module.sleep")
+    bot._client.positions = [
+        {
+            "symbol": symbol,
+            "quantity": 3.0,
+            "side": "long",
+            "average_entry_price": 100.0,
+            "market_value": 300.0,
+        }
+        for symbol in ("AAPL", "ZZZZ", "MSFT")
+    ]
+
+    results = bot.close_positions(["AAPL", "ZZZZ", "MSFT", "AMD", "AAPL"])
+
+    assert [(item["symbol"], item["ok"]) for item in results] == [
+        ("AAPL", True),
+        ("ZZZZ", False),
+        ("MSFT", True),
+        ("AMD", True),
+    ]
+    assert [
+        (order["symbol"], order["side"]) for order in bot._client.submitted_orders
+    ] == [("AAPL", "sell"), ("MSFT", "sell")]
+
+
+def test_each_trade_is_announced_once_with_its_real_result(intraday_bot, mocker):
+    bot, _ = intraday_bot
+    mocker.patch("app.brokers.alpaca.paper_trading.time_module.sleep")
+    mocker.patch.object(Settings, "has_telegram_credentials", return_value=True)
+    messages = []
+    mocker.patch.object(bot, "_notify", side_effect=messages.append)
+    bot._active_symbols = ("TSLA",)
+    now = datetime.now(timezone.utc)
+    fills = [
+        {
+            "symbol": "TSLA",
+            "side": "sell",
+            "quantity": 10.0,
+            "price": 101.0,
+            "filled_at": moment.isoformat(),
+            "client_order_id": identifier,
+            "order_type": "market",
+        }
+        for moment, identifier in (
+            (now - timedelta(days=1), "pb-tsla-202612221620-s-1898bfdb0477"),
+        )
+    ]
+    bot._client.get_filled_orders = lambda days: list(fills)
+    mocker.patch.object(bot._client, "get_positions", return_value=[])
+    account = bot._client.get_account_snapshot()
+    account.equity = 100_050.0
+    mocker.patch.object(bot._client, "get_account_snapshot", return_value=account)
+
+    bot._run_exclusive_cycle()
+    assert messages == []
+
+    entry = bot._client.bracket_orders[0]
+    fills.append(
+        {
+            **fills[0],
+            "quantity": float(entry["quantity"]),
+            "filled_at": datetime.now(timezone.utc).isoformat(),
+            "client_order_id": entry["client_order_id"],
+        }
+    )
+    bot._run_exclusive_cycle()
+    bot._run_exclusive_cycle()
+    assert len(messages) == 1
+    assert "apuesto a que baja" in messages[0]
+    assert "🛑 Si sube a $102.00" in messages[0]
+    assert "Hoy vamos ganando $50.00" in messages[0]
+
+    # El objetivo se ejecuta en Alpaca, sin una orden del bot.
+    fills.append(
+        {
+            **fills[1],
+            "side": "buy",
+            "price": 99.0,
+            "filled_at": datetime.now(timezone.utc).isoformat(),
+            "client_order_id": "64d62909-d720-472f-bd3b-39b0ebec83bc",
+            "order_type": "limit",
+        }
+    )
+    bot._run_exclusive_cycle()
+    assert len(messages) == 2
+    assert "¡Ganamos" in messages[1]
+    assert "Llegó al objetivo" in messages[1]
+
+
+def test_a_failed_notice_does_not_stop_the_bot(intraday_bot, mocker):
+    bot, _ = intraday_bot
+    mocker.patch.object(Settings, "has_telegram_credentials", return_value=True)
+    bot._client.get_filled_orders = mocker.Mock(side_effect=AlpacaConnectionError("x"))
+    bot._announce_trades()
+
+
+def test_full_slots_are_not_reported_as_missing_signals(intraday_bot):
+    bot, _ = intraday_bot
+    strategy = INTRADAY_STRATEGIES["candles"]
+    positions = [
+        {"symbol": f"S{index}"} for index in range(strategy.risk.max_open_positions)
+    ]
+
+    opened = bot._process_intraday_entries(
+        strategy,
+        account=bot._client.get_account_snapshot(),
+        positions=positions,
+        open_orders=[],
+        risk_state=RiskState(0.0, 100_000.0, False, 5),
+        now=datetime.now(timezone.utc),
+    )
+
+    assert opened == 0
+    assert bot.status()["last_decision"].startswith("Cupos llenos: 5 de 5")
+
+
+@pytest.mark.parametrize("reason", ["near_close", "left_from_yesterday"])
+@pytest.mark.parametrize("mode", ["long_short", "candles", "protected"])
+def test_intraday_positions_do_not_sleep_open(intraday_bot, mocker, reason, mode):
+    bot, _ = intraday_bot
+    nasdaq_moves(bot, mocker, "short")
+    bot._persist_mode(mode)
+    bot._active_symbols = ("TSLA",)
+    bot._run_cycle()
+    hold_short(bot, mocker)
+    if reason == "near_close":
+        bot._client.time_to_close = timedelta(minutes=5)
+    else:
+        with Session(bot._engine) as session:
+            session.query(TradingSignal).one().data_timestamp -= timedelta(days=1)
+            session.commit()
+    # También se cierra si después se eligió el otro modo.
+    bot._persist_mode("trend")
+    mocker.patch.object(bot, "_process_equity_breakouts", return_value=0)
+    bot._run_cycle()
+
+    assert bot._client.submitted_orders[0]["side"] == "buy"
+
+
+@pytest.mark.parametrize("direction", ["long", "short", "none"])
+def test_candles_only_open_with_the_nasdaq(intraday_bot, mocker, direction):
+    bot, _ = intraday_bot
+    bot._persist_mode("candles")
+    nasdaq_moves(bot, mocker, direction)
+    bot._run_cycle()
+
+    opened = [order["side"] for order in bot._client.bracket_orders]
+    assert opened == ([] if direction == "none" else [direction])
+    if direction == "none":
+        assert "Nasdaq" in bot.status()["last_decision"]
+
+
+def test_candles_do_not_open_with_an_older_nasdaq_candle(intraday_bot, mocker):
+    bot, _ = intraday_bot
+    bot._persist_mode("candles")
+    nasdaq_moves(bot, mocker, "long", minutes_late=5)
+    bot._run_cycle()
+    assert bot._client.bracket_orders == []
+
+
+def test_candle_positions_ignore_the_day_average(intraday_bot, mocker):
+    bot, signals = intraday_bot
+    nasdaq_moves(bot, mocker, "short")
+    bot._persist_mode("candles")
+    bot._active_symbols = ("TSLA",)
+    bot._run_cycle()
+    hold_short(bot, mocker)
+    with Session(bot._engine) as session:
+        signal = session.query(TradingSignal).one()
+        assert signal.rationale.startswith("Velas de 5 minutos:")
+        signal.data_timestamp -= timedelta(seconds=30)
+        session.commit()
+    signals["TSLA"] = {**IMPULSE["short"], "close": 101.0}
+    bot._run_cycle()
+
+    assert bot._client.submitted_orders == []
+    assert bot._client.canceled_brackets == []
+
+
+@pytest.fixture
+def protected_short(intraday_bot, mocker):
+    """Un corto abierto en el modo Protegido, con las órdenes a mercado simuladas."""
+    bot, _ = intraday_bot
+    nasdaq_moves(bot, mocker, "short")
+    mocker.patch("app.brokers.alpaca.paper_trading.time_module.sleep")
+    bot._persist_mode("protected")
+    bot._active_symbols = ("TSLA",)
+    bot._shortable_symbols = frozenset({"TSLA", "AMD"})
+    bot._run_exclusive_cycle()
+    hold_short(bot, mocker)
+
+    def close_position(**order):
+        bot._client.positions = []
+        bot._client.open_orders = []
+        return {"id": "exit-1", "status": "filled", **order}
+
+    submit = mocker.patch.object(
+        bot._client, "submit_market_order", side_effect=close_position
+    )
+
+    def goes(result):
+        bot._client.positions[0]["unrealized_pl"] = result
+        bot._run_exclusive_watch()
+
+    yield bot, goes, submit
+
+
+def exit_reasons(bot):
+    with Session(bot._engine) as session:
+        return [
+            event.reason
+            for event in session.query(RiskEvent).filter_by(event_type="paper_bot_exit")
+        ]
+
+
+def test_protected_entry_risks_the_maximum_loss(protected_short):
+    bot, _, _ = protected_short
+    entry = bot._client.bracket_orders[0]
+    loss = (entry["stop_loss"] - 101.0) * entry["quantity"]
+    assert loss == pytest.approx(100, abs=1)
+
+
+def test_protected_position_is_sold_when_it_gives_back_a_fifth(protected_short):
+    bot, goes, submit = protected_short
+    # Otra acción da señal, pero hasta ahora no había motivo para revisarla.
+    bot._active_symbols = ("AMD", "TSLA")
+    goes(90.0)
+    goes(120.0)
+    goes(97.0)
+    submit.assert_not_called()
+
+    goes(96.0)
+    assert submit.call_args.kwargs["side"] == "buy"
+    assert exit_reasons(bot) == ["profit_protected"]
+    # El cupo libre se usa sin esperar la próxima vela, y no repite la señal vieja.
+    assert [order["symbol"] for order in bot._client.bracket_orders] == ["TSLA", "AMD"]
+
+
+def test_protected_position_looks_for_a_replacement_after_its_stop(protected_short):
+    bot, goes, submit = protected_short
+    bot._active_symbols = ("AMD", "TSLA")
+    goes(-50.0)
+    bot._client.positions = []
+    # Alpaca tarda en cancelar el objetivo: se vuelve a intentar.
+    bot._run_exclusive_watch()
+    assert len(bot._client.bracket_orders) == 1
+
+    bot._client.open_orders = []
+    bot._run_exclusive_watch()
+    submit.assert_not_called()
+    assert [order["symbol"] for order in bot._client.bracket_orders] == ["TSLA", "AMD"]
+
+
+def test_protected_position_leaves_after_losing_for_an_hour(protected_short):
+    bot, goes, submit = protected_short
+    bot._watched["TSLA"].opened_at -= timedelta(minutes=59)
+    goes(-20.0)
+    submit.assert_not_called()
+    bot._watched["TSLA"].opened_at -= timedelta(minutes=2)
+    goes(20.0)
+    submit.assert_not_called()
+    goes(-20.0)
+    assert exit_reasons(bot) == ["losing_too_long"]
+
+
+def test_a_decided_exit_is_finished_even_if_the_price_recovers(protected_short):
+    bot, goes, submit = protected_short
+    goes(100.0)
+    bot._client.bracket_released = False
+    goes(80.0)
+    submit.assert_not_called()
+    bot._client.bracket_released = True
+    goes(130.0)
+    submit.assert_called_once()
+
+
+def test_best_result_is_recovered_from_the_candles_after_a_restart(
+    protected_short, mocker
+):
+    bot, _, submit = protected_short
+    bot._watched = {}
+    now = datetime.now(timezone.utc)
+    mocker.patch(
+        "app.brokers.alpaca.paper_trading.completed_intraday_bars",
+        return_value=[
+            # La primera es anterior a la operación.
+            {"timestamp": (now - timedelta(hours=1)).isoformat(), "low": 90.0},
+            {"timestamp": (now + timedelta(seconds=1)).isoformat(), "low": 100.0},
+        ],
+    )
+    # Llegó a ganar unos $198, así que con $150 ya devolvió más de 20%.
+    bot._client.positions[0]["unrealized_pl"] = 150.0
+    bot._run_exclusive_cycle()
+    submit.assert_called_once()
+
+
+def test_other_modes_are_not_watched_between_candles(intraday_bot, mocker):
+    bot, _ = intraday_bot
+    nasdaq_moves(bot, mocker, "short")
+    bot._persist_mode("candles")
+    bot._active_symbols = ("TSLA",)
+    bot._run_cycle()
+    hold_short(bot, mocker)
+    bot._run_cycle()
+    assert bot._watched == {}
+
+
+def test_protected_positions_are_checked_between_candles(protected_short, mocker):
+    bot, _, _ = protected_short
+    mocker.patch("app.brokers.alpaca.paper_trading.WATCH_INTERVAL_SECONDS", 0.02)
+    mocker.patch.object(bot, "_seconds_until_next_cycle", return_value=0.3)
+    watch = mocker.patch.object(
+        bot,
+        "_run_exclusive_watch",
+        # Un corte breve no detiene la vigilancia ni pausa el bot.
+        side_effect=[AlpacaConnectionError("corte"), *[None] * 50],
+    )
+    asyncio.run(bot._wait_for_next_cycle())
+    assert watch.call_count > 1
+    assert bot._armed.is_set()
+
+
+def test_protection_numbers_persist_and_only_change_while_paused(tmp_path):
+    bot = create_test_bot(tmp_path)
+    assert bot.status()["protection"]["max_loss"] == 100
+    rules = ProtectionRules(max_loss=400, protect_from=300, give_back_percent=70)
+    asyncio.run(bot.set_protection_rules(rules))
+    # Elegir otro modo no borra los números.
+    asyncio.run(bot.set_mode("protected"))
+    asyncio.run(bot.set_mode("trend"))
+    assert bot._protection_rules() == rules
+
+    bot._armed.set()
+    with pytest.raises(PaperBotError):
+        asyncio.run(bot.set_protection_rules(ProtectionRules()))
+    bot.close()
+
+
+def test_bot_state_and_orders_are_isolated_by_trading_account(tmp_path):
+    first = create_test_bot(tmp_path)
+    second = PaperTradingBot(
+        first._settings,
+        FakePaperClient(),
+        trading_account_id=2,
+    )
+    bar_timestamp = datetime.now(timezone.utc)
+    first_order_id = first._client_order_id("SPY", "long", bar_timestamp)
+    second_order_id = second._client_order_id("SPY", "long", bar_timestamp)
+
+    async def configure_bots():
+        await first.set_mode("candles")
+        await first.set_aggression_level(2)
+        await first.emergency_stop()
+        await second.set_mode("long_short")
+
+    asyncio.run(configure_bots())
+    assert first._register_order(
+        client_order_id=first_order_id,
+        symbol="SPY",
+        side="long",
+        quantity=1,
+        entry=100,
+        stop=95,
+        target=110,
+        bar_timestamp=bar_timestamp,
+        rationale="first account",
+    )
+    assert second._register_order(
+        client_order_id=second_order_id,
+        symbol="SPY",
+        side="long",
+        quantity=1,
+        entry=100,
+        stop=95,
+        target=110,
+        bar_timestamp=bar_timestamp,
+        rationale="second account",
+    )
+
+    first_status = first.status()
+    second_status = second.status()
+    assert first_status["mode"] == "candles"
+    assert first_status["aggression_level"] == 2
+    assert first_status["emergency_stop"] is True
+    assert first_status["last_order"]["client_order_id"] == first_order_id
+    assert second_status["mode"] == "long_short"
+    assert second_status["aggression_level"] == 5
+    assert second_status["emergency_stop"] is False
+    assert second_status["last_order"]["client_order_id"] == second_order_id
+
+    first.close()
+    second.close()
+
+
+def test_protection_numbers_and_notices_are_isolated_by_trading_account(tmp_path):
+    first = create_test_bot(tmp_path)
+    second = PaperTradingBot(
+        first._settings, FakePaperClient(), trading_account_id=2
+    )
+    asyncio.run(first.set_protection_rules(ProtectionRules(max_loss=400)))
+    asyncio.run(second.set_protection_rules(ProtectionRules(max_loss=50)))
+    assert first.status()["protection"]["max_loss"] == 400
+    assert second.status()["protection"]["max_loss"] == 50
+
+    bar_time = datetime.now(timezone.utc)
+    order_id = first._client_order_id("SPY", "long", bar_time)
+    first._register_order(
+        client_order_id=order_id,
+        symbol="SPY",
+        side="long",
+        quantity=1,
+        entry=100,
+        stop=95,
+        target=110,
+        bar_timestamp=bar_time,
+        rationale="Velas de 5 minutos: Martillo.",
+    )
+    fill = {"client_order_id": order_id, "symbol": "SPY"}
+    assert first._trade_context(fill)["signal"]["stop_loss"] == 95
+    assert second._trade_context(fill)["signal"] is None
+    first.close()
+    second.close()
+
+
+@pytest.fixture
+def candle_short(intraday_bot, mocker):
+    """Un corto abierto en el modo Velas."""
+    bot, _ = intraday_bot
+    nasdaq_moves(bot, mocker, "short")
+    mocker.patch("app.brokers.alpaca.paper_trading.time_module.sleep")
+    bot._persist_mode("candles")
+    bot._active_symbols = ("TSLA",)
+    bot._shortable_symbols = frozenset({"TSLA", "AMD"})
+    bot._run_cycle()
+    hold_short(bot, mocker)
+    yield bot
+
+
+def test_session_end_is_retried_until_alpaca_releases_the_shares(candle_short, mocker):
+    bot = candle_short
+    notify = mocker.patch.object(bot, "_notify")
+    bot._client.time_to_close = timedelta(minutes=5)
+    bot._client.bracket_released = False
+    bot._run_exclusive_cycle()
+    assert bot._needs_watch()
+    notify.assert_not_called()
+
+    for _ in range(3):
+        bot._run_exclusive_watch()
+    assert bot._client.submitted_orders == []
+    # Un solo aviso, no uno cada 15 segundos.
+    assert "TSLA" in notify.call_args.args[0]
+    notify.assert_called_once()
+
+    bot._client.clock_open = False
+    for _ in range(2):
+        bot._run_exclusive_watch()
+    assert notify.call_count == 2
+    assert "El mercado cerró" in notify.call_args.args[0]
+    bot._client.clock_open = True
+
+    bot._client.bracket_released = True
+    bot._run_exclusive_watch()
+    assert bot._client.submitted_orders[0]["side"] == "buy"
+    assert exit_reasons(bot) == ["session_end"]
+
+    bot._client.positions = []
+    bot._run_exclusive_watch()
+    assert not bot._needs_watch()
+
+
+def test_exits_between_candles_do_not_open_candle_trades(candle_short):
+    bot = candle_short
+    bot._active_symbols = ("AMD", "TSLA")
+    bot._pending_exits["TSLA"] = PendingExit("session_end")
+    bot._run_exclusive_watch()
+    assert len(bot._client.submitted_orders) == 1
+    assert len(bot._client.bracket_orders) == 1
+
+
+def test_position_without_stop_is_closed(candle_short):
+    bot = candle_short
+    bot._run_cycle()
+    assert bot._client.submitted_orders == []
+    bot._client.stop_is_live = False
+    bot._run_cycle()
+    assert exit_reasons(bot) == ["stop_missing"]
+
+
+def test_a_connection_error_does_not_leave_other_positions_open(tmp_path, mocker):
+    bot = create_test_bot(tmp_path)
+    bot._armed.set()
+    positions = [
+        {"symbol": symbol, "quantity": -1.0, "side": "short"}
+        for symbol in ("AAPL", "AMD", "AMZN")
+    ]
+    mocker.patch.object(
+        bot,
+        "_active_signal",
+        return_value={
+            "id": 1,
+            "status": "managed_position",
+            "direction": "short",
+            "intraday_strategy": INTRADAY_STRATEGIES["candles"],
+        },
+    )
+    manage = mocker.patch.object(
+        bot,
+        "_manage_intraday_position",
+        side_effect=[AlpacaConnectionError("corte"), None, None],
+    )
+    with pytest.raises(AlpacaConnectionError):
+        bot._manage_open_positions(
+            positions=positions,
+            open_orders=[],
+            broker_orders=[],
+            market_open=True,
+            now=datetime.now(timezone.utc),
+        )
+    assert manage.call_count == 3
+    bot.close()
+
+
+def test_a_failed_cycle_is_repeated_without_waiting_for_the_next_candle(
+    candle_short, mocker
+):
+    bot = candle_short
+    bot._handle_cycle_error(AlpacaConnectionError("corte"))
+    assert bot._needs_watch()
+    cycle = mocker.patch.object(bot, "_run_cycle")
+    bot._run_exclusive_watch()
+    cycle.assert_called_once()
+    assert not bot._needs_watch()
+    assert bot.status()["last_error"] is None
+
+
+def test_bot_finishes_a_manual_close_that_alpaca_delayed(candle_short, mocker):
+    bot = candle_short
+    mocker.patch("app.brokers.alpaca.paper_trading.INITIAL_SYMBOLS", {"TSLA"})
+    bot._client.bracket_released = False
+    result = bot.close_positions(["TSLA"])[0]
+    assert result["ok"] is False
+    assert "cada 15 segundos" in result["message"]
+
+    bot._client.bracket_released = True
+    bot._run_exclusive_watch()
+    assert exit_reasons(bot) == ["manual_close"]
+
+
+def test_closing_after_hours_says_if_the_stop_is_missing(candle_short, mocker):
+    bot = candle_short
+    mocker.patch("app.brokers.alpaca.paper_trading.INITIAL_SYMBOLS", {"TSLA"})
+    bot._client.clock_open = False
+    assert "conserva" in bot.close_positions(["TSLA"])[0]["message"]
+    bot._client.open_orders = []
+    assert "no tiene stop" in bot.close_positions(["TSLA"])[0]["message"]
