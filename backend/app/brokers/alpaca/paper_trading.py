@@ -11,7 +11,7 @@ from math import isfinite
 from typing import Any
 
 from sqlalchemy import and_, func, or_, select
-from sqlalchemy.exc import IntegrityError, OperationalError
+from sqlalchemy.exc import IntegrityError, OperationalError, SQLAlchemyError
 from sqlalchemy.orm import Session
 
 from app.analysis.indicators import calculate_indicators
@@ -34,6 +34,7 @@ from app.database.session import create_database_engine
 from app.news.sentiment import analyze_news_article, deduplicate_articles
 from app.risk.manager import RiskConfig, RiskContext, RiskManager
 from app.services.notification_service import notification_service
+from app.services.trade_messages import account_block, interpret_fills, trade_block
 from app.strategies.crypto_trend import (
     CRYPTO_HISTORY_DAYS,
     completed_four_hour_bars,
@@ -68,6 +69,9 @@ NO_FILL_CONFIRMATION_SECONDS = 10 * 60
 # Margen bajo el stop para que la orden límite se ejecute en caídas rápidas.
 CRYPTO_STOP_LIMIT_OFFSET = 0.02
 CANCEL_CONFIRMATION_ATTEMPTS = 5
+# Las órdenes a mercado se ejecutan en 1 o 2 segundos.
+FILL_WAIT_SECONDS = 3
+TRADE_NOTICE_EVENT = "trade_notice"
 PROTECTIVE_ORDER_PREFIX = "pb-stop-"
 PROTECTIVE_ORDER_TYPES = ("crypto_stop_limit", "equity_stop")
 ENTRY_ORDER_TYPES = ("market_bracket", "crypto_market")
@@ -180,6 +184,8 @@ class PaperTradingBot:
         self._wake = asyncio.Event()
         # Un ciclo y un cierre manual no pueden mover la misma posición a la vez.
         self._operation_lock = threading.Lock()
+        # Sin avisos previos, no se avisa de lo anterior a este arranque.
+        self._created_at = datetime.now(timezone.utc)
         self._task: asyncio.Task[None] | None = None
         self._last_cycle: datetime | None = None
         self._last_error: str | None = None
@@ -194,18 +200,116 @@ class PaperTradingBot:
     def close(self) -> None:
         self._engine.dispose()
 
-    def _notify(self, title: str, message: str) -> None:
+    def _notify(self, message: str) -> None:
         """Avisa por Telegram sin retrasar ni detener el ciclo de operación."""
         if not self._settings.has_telegram_credentials():
             return
 
         def send() -> None:
             try:
-                notification_service.send_alert(title, message, channel="telegram")
+                notification_service.send_telegram(message)
             except Exception as exc:
                 logger.error("No se pudo enviar el aviso: %s", type(exc).__name__)
 
         threading.Thread(target=send, daemon=True).start()
+
+    def _announce_trades(self) -> None:
+        """Avisa de lo ejecutado desde el último aviso, con el precio real.
+
+        Parte de las ejecuciones de Alpaca para incluir los stops y objetivos,
+        que se ejecutan sin pasar por el bot.
+        """
+        if not self._settings.has_telegram_credentials():
+            return
+        try:
+            with Session(self._engine) as session:
+                last_notice = session.scalar(
+                    select(RiskEvent)
+                    .where(RiskEvent.event_type == TRADE_NOTICE_EVENT)
+                    .order_by(RiskEvent.id.desc())
+                    .limit(1)
+                )
+                since = (
+                    parse_timestamp(last_notice.details["filled_at"])
+                    if last_notice
+                    else self._created_at
+                )
+            fills = [
+                fill
+                for fill in interpret_fills(self._client.get_filled_orders(days=90))
+                if parse_timestamp(fill.order["filled_at"]) > since
+            ]
+            if not fills:
+                return
+            now = datetime.now(timezone.utc)
+            blocks = [
+                trade_block(fill, now=now, **self._trade_context(fill.order))
+                for fill in fills
+            ]
+            account = self._client.get_account_snapshot()
+            blocks.append(
+                account_block(
+                    account.equity, account.last_equity, self._client.get_positions()
+                )
+            )
+            # Se guarda antes de enviar: es peor repetir avisos que perder uno.
+            with Session(self._engine) as session:
+                session.add(
+                    RiskEvent(
+                        event_type=TRADE_NOTICE_EVENT,
+                        severity="info",
+                        decision="notified",
+                        reason="Aviso de operaciones enviado por Telegram.",
+                        details={"filled_at": fills[-1].order["filled_at"]},
+                    )
+                )
+                session.commit()
+        except (AlpacaConnectionError, SQLAlchemyError) as exc:
+            # Un aviso nunca detiene la operación; el próximo ciclo lo reintenta.
+            logger.warning("Aviso de operaciones pendiente: %s", type(exc).__name__)
+            return
+        self._notify("\n\n".join(blocks))
+
+    def _trade_context(self, order: dict[str, Any]) -> dict[str, Any]:
+        """Motivo, stop y objetivo que el bot registró para una ejecución."""
+        with Session(self._engine) as session:
+            signal = session.scalar(
+                select(TradingSignal)
+                .join(Order, Order.signal_id == TradingSignal.id)
+                .where(Order.client_order_id == order["client_order_id"])
+            )
+            exits = session.scalars(
+                select(RiskEvent)
+                .where(
+                    RiskEvent.event_type == "paper_bot_exit",
+                    RiskEvent.symbol == order["symbol"],
+                )
+                .order_by(RiskEvent.id.desc())
+                .limit(50)
+            )
+            return {
+                "signal": signal
+                and {
+                    "rationale": signal.rationale,
+                    "stop_loss": (
+                        None if signal.stop_loss is None else float(signal.stop_loss)
+                    ),
+                    "take_profit": (
+                        None
+                        if signal.take_profit is None
+                        else float(signal.take_profit)
+                    ),
+                },
+                "exit_reason": next(
+                    (
+                        event.reason
+                        for event in exits
+                        if (event.details or {}).get("client_order_id")
+                        == order["client_order_id"]
+                    ),
+                    None,
+                ),
+            }
 
     def _control_state(self, equity: float, today: date) -> RiskState:
         week_start = today - timedelta(days=today.weekday())
@@ -860,11 +964,6 @@ class PaperTradingBot:
         )
         self._last_order = result
         self._last_decision = f"Orden Paper enviada para {symbol}."
-        self._notify(
-            "Orden Paper",
-            f"{direction.upper()} {symbol} × {int(decision['quantity'])} a ~{entry}. "
-            f"Stop {stop}, objetivo {target}.",
-        )
         positions.append(
             {
                 "symbol": symbol,
@@ -1109,10 +1208,6 @@ class PaperTradingBot:
             )
             self._last_order = result
             self._last_decision = f"Orden Paper enviada para {symbol}."
-            self._notify(
-                "Compra Paper",
-                f"{symbol} × {quantity} a ~{entry}. Stop {stop:.2f}.",
-            )
             cash -= float(decision["notional"])
             held_symbols.add(symbol)
             positions.append(
@@ -1277,11 +1372,6 @@ class PaperTradingBot:
             self._last_order = result
             self._last_decision = (
                 f"{symbol}: apuesta a que {'sube' if side == 'long' else 'baja'}."
-            )
-            self._notify(
-                "Largo Paper" if side == "long" else "Corto Paper",
-                f"{symbol} × {quantity} a ~{entry}. Stop {stop:.2f}, "
-                f"objetivo {target:.2f}.",
             )
             exposure += float(decision["notional"])
             open_count += 1
@@ -1606,10 +1696,6 @@ class PaperTradingBot:
         )
         self._last_order = result
         self._last_decision = f"Salida Paper enviada para {symbol}: {reason}."
-        self._notify(
-            "Venta Paper" if side == "sell" else "Cierre de corto Paper",
-            f"{symbol} × {quantity}. Motivo: {reason}.",
-        )
 
     def close_positions(self, symbols: list[str]) -> list[dict[str, Any]]:
         """Cierra a mercado lo que pide el usuario, aunque el bot esté en pausa."""
@@ -1624,11 +1710,12 @@ class PaperTradingBot:
                     results.append({"symbol": symbol, "ok": True, "message": message})
                 except (AlpacaConnectionError, PaperBotError, ValueError) as exc:
                     results.append({"symbol": symbol, "ok": False, "message": str(exc)})
-            time_module.sleep(1)
+            time_module.sleep(FILL_WAIT_SECONDS)
             try:
                 self._reconcile_orders(self._client.get_recent_orders(days=30))
             except AlpacaConnectionError:
                 logger.warning("El próximo ciclo confirmará los cierres manuales.")
+            self._announce_trades()
             self._last_decision = "Cierre manual. " + " ".join(
                 item["message"] for item in results
             )
@@ -2208,10 +2295,6 @@ class PaperTradingBot:
         )
         self._last_order = result
         self._last_decision = f"Orden Paper enviada para {symbol}."
-        self._notify(
-            "Compra Paper",
-            f"{symbol} × {quantity} a ~{entry}. Stop {stop:.2f}.",
-        )
         positions.append(
             {
                 "symbol": symbol,
@@ -2346,8 +2429,13 @@ class PaperTradingBot:
 
     def _run_exclusive_cycle(self) -> None:
         with self._operation_lock:
-            if self._armed.is_set():
-                self._run_cycle()
+            if not self._armed.is_set():
+                return
+            last_order = self._last_order
+            self._run_cycle()
+            if self._last_order is not last_order:
+                time_module.sleep(FILL_WAIT_SECONDS)
+            self._announce_trades()
 
     def _handle_cycle_error(self, exc: Exception) -> None:
         """Tolera cortes breves; pausa ante errores repetidos o ambiguos.
@@ -2373,8 +2461,8 @@ class PaperTradingBot:
         self._armed.clear()
         logger.error("Paper bot paused after %s", type(exc).__name__)
         self._notify(
-            "Bot Paper pausado",
-            f"{self._last_error} Las posiciones abiertas necesitan revisión.",
+            f"⚠️ Me pausé por un problema\n{self._last_error}\n"
+            "👀 Revisa las operaciones abiertas: en pausa no las vigilo."
         )
 
     @staticmethod

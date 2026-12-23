@@ -291,6 +291,8 @@ class AlpacaPaperClient:
                 "quantity": float(order.filled_qty),
                 "price": float(order.filled_avg_price),
                 "filled_at": order.filled_at.isoformat(),
+                "client_order_id": str(order.client_order_id),
+                "order_type": str(getattr(order.type, "value", order.type)),
                 # El bot marca así sus ventas en corto; ver _client_order_id.
                 "opens_short": bool(
                     re.fullmatch(

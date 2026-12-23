@@ -1090,6 +1090,77 @@ def test_closing_all_continues_after_one_failure(intraday_bot, mocker):
     ] == [("AAPL", "sell"), ("MSFT", "sell")]
 
 
+def test_each_trade_is_announced_once_with_its_real_result(intraday_bot, mocker):
+    bot, _ = intraday_bot
+    mocker.patch("app.brokers.alpaca.paper_trading.time_module.sleep")
+    mocker.patch.object(Settings, "has_telegram_credentials", return_value=True)
+    messages = []
+    mocker.patch.object(bot, "_notify", side_effect=messages.append)
+    bot._active_symbols = ("TSLA",)
+    now = datetime.now(timezone.utc)
+    fills = [
+        {
+            "symbol": "TSLA",
+            "side": "sell",
+            "quantity": 10.0,
+            "price": 101.0,
+            "filled_at": moment.isoformat(),
+            "client_order_id": identifier,
+            "order_type": "market",
+        }
+        for moment, identifier in (
+            (now - timedelta(days=1), "pb-tsla-202612221620-s-1898bfdb0477"),
+        )
+    ]
+    bot._client.get_filled_orders = lambda days: list(fills)
+    mocker.patch.object(bot._client, "get_positions", return_value=[])
+    account = bot._client.get_account_snapshot()
+    account.equity = 100_050.0
+    mocker.patch.object(bot._client, "get_account_snapshot", return_value=account)
+
+    bot._run_exclusive_cycle()
+    assert messages == []
+
+    entry = bot._client.bracket_orders[0]
+    fills.append(
+        {
+            **fills[0],
+            "quantity": float(entry["quantity"]),
+            "filled_at": datetime.now(timezone.utc).isoformat(),
+            "client_order_id": entry["client_order_id"],
+        }
+    )
+    bot._run_exclusive_cycle()
+    bot._run_exclusive_cycle()
+    assert len(messages) == 1
+    assert "apuesto a que baja" in messages[0]
+    assert "🛑 Si sube a $102.00" in messages[0]
+    assert "Hoy vamos ganando $50.00" in messages[0]
+
+    # El objetivo se ejecuta en Alpaca, sin una orden del bot.
+    fills.append(
+        {
+            **fills[1],
+            "side": "buy",
+            "price": 99.0,
+            "filled_at": datetime.now(timezone.utc).isoformat(),
+            "client_order_id": "64d62909-d720-472f-bd3b-39b0ebec83bc",
+            "order_type": "limit",
+        }
+    )
+    bot._run_exclusive_cycle()
+    assert len(messages) == 2
+    assert "¡Ganamos" in messages[1]
+    assert "Llegó al objetivo" in messages[1]
+
+
+def test_a_failed_notice_does_not_stop_the_bot(intraday_bot, mocker):
+    bot, _ = intraday_bot
+    mocker.patch.object(Settings, "has_telegram_credentials", return_value=True)
+    bot._client.get_filled_orders = mocker.Mock(side_effect=AlpacaConnectionError("x"))
+    bot._announce_trades()
+
+
 def test_full_slots_are_not_reported_as_missing_signals(intraday_bot):
     bot, _ = intraday_bot
     strategy = INTRADAY_STRATEGIES["candles"]
