@@ -567,19 +567,25 @@ def notification_response(results: dict[str, bool]) -> dict:
         raise HTTPException(502, {"message": "No se pudo enviar", "results": results})
     return {"success": all(results.values()), "results": results}
 
-#@app.post("/api/notifications/telegram", dependencies=[Depends(require_api_key)])
-@app.post("/api/notifications/telegram")
+@app.post(
+    "/api/notifications/telegram",
+    dependencies=[Depends(require_api_key)],
+)
 def send_telegram_notification(data: TelegramRequest) -> dict:
     sent = notification_service.send_telegram(message=data.message)
     return notification_response({"telegram": sent})
 
-# @app.post("/api/notifications/email", dependencies=[Depends(require_api_key)])
-@app.post("/api/notifications/email")
+@app.post(
+    "/api/notifications/email",
+    dependencies=[Depends(require_api_key)],
+)
 def send_email_notification(data: EmailRequest) -> dict:
     sent = notification_service.send_email(**data.model_dump())
     return notification_response({"email": sent})
 
-#@app.post("/api/notifications/alert", dependencies=[Depends(require_api_key)])
-@app.post("/api/notifications/alert")
+@app.post(
+    "/api/notifications/alert",
+    dependencies=[Depends(require_api_key)],
+)
 def send_alert_notification(data: AlertRequest) -> dict:
     return notification_response(notification_service.send_alert(**data.model_dump()))

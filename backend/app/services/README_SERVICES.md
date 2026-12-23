@@ -28,7 +28,11 @@ app/
 
 ## 3. Configuración inicial
 
-Antes de utilizar los servicios, se deben configurar las variables de entorno en el archivo `.env` ubicado en la raíz del proyecto.
+Antes de utilizar los servicios, configura las variables en `backend/.env` (puedes partir de `backend/.env.example`).
+
+Los endpoints HTTP de notificaciones requieren el encabezado `X-API-Key`. Su valor debe coincidir con `NOTIFICATIONS_API_KEY`.
+
+NOTIFICATIONS_API_KEY=una_clave_aleatoria_larga
 
 ### Variables de Telegram
 
@@ -60,10 +64,11 @@ EMAIL_PASSWORD=tu_contrasena_de_aplicacion
 
 ### Dependencias
 
-Instalar las dependencias necesarias:
+Las dependencias están declaradas en `backend/requirements.txt`. Desde la raíz del proyecto, instálalas con:
 
-bash
-pip install requests pydantic-settings
+```powershell
+.\.venv\Scripts\python.exe -m pip install -r backend\requirements.txt
+```
 
 
 El proyecto también debe contar con la configuración de `python-dotenv` si utiliza dicha dependencia en otras partes de la aplicación.
