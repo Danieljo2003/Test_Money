@@ -69,6 +69,24 @@ class Settings(BaseSettings):
         validation_alias="DATABASE_URL_UNPOOLED",
     )
 
+    # Authentication and account isolation
+    neon_auth_base_url: str = Field(
+        default="",
+        validation_alias="NEON_AUTH_BASE_URL",
+    )
+    neon_auth_jwks_url: str = Field(
+        default="",
+        validation_alias="NEON_AUTH_JWKS_URL",
+    )
+    alpaca_credentials_encryption_key: str = Field(
+        default="",
+        validation_alias="ALPACA_CREDENTIALS_ENCRYPTION_KEY",
+    )
+    frontend_origins: str = Field(
+        default="http://localhost:3000,http://127.0.0.1:3000",
+        validation_alias="FRONTEND_ORIGINS",
+    )
+
     # TELEGRAM
     telegram_bot_token: str = Field(
         default="",

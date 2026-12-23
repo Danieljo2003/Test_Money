@@ -2,10 +2,12 @@
 
 import { useEffect, useMemo, useRef, useState } from "react";
 import { BotBar } from "@/components/bot-bar";
+import { AuthActions } from "@/components/auth-actions";
 import { EquityChart } from "@/components/equity-chart";
 import { MarketChart } from "@/components/market-chart";
 import { Rules } from "@/components/rules";
 import { History, Positions } from "@/components/tables";
+import { TradingAccountSetup } from "@/components/trading-account-setup";
 import { describe, Watchlist } from "@/components/watchlist";
 import {
   usePolling,
@@ -14,6 +16,7 @@ import {
   type Position,
   type Scan,
   type Trade,
+  type TradingAccountConnection,
 } from "@/lib/api";
 import {
   clockTime,
@@ -43,6 +46,40 @@ function useOrderNotifications(order: BotStatus["last_order"] | undefined) {
 }
 
 export default function Home() {
+  const tradingAccount = usePolling<TradingAccountConnection>(
+    "/api/trading-account",
+    30_000,
+  );
+
+  if (tradingAccount.error) {
+    return (
+      <main className="shell">
+        <p className="alert" role="alert">{tradingAccount.error}</p>
+        <button type="button" onClick={tradingAccount.refresh}>
+          Reintentar
+        </button>
+      </main>
+    );
+  }
+  if (!tradingAccount.data) {
+    return (
+      <main className="auth-page">
+        <p className="muted">Comprobando tu cuenta…</p>
+      </main>
+    );
+  }
+  if (!tradingAccount.data.connected) {
+    return <TradingAccountSetup onConnected={tradingAccount.refresh} />;
+  }
+
+  return (
+    <Dashboard
+      accountNumber={tradingAccount.data.account_number}
+    />
+  );
+}
+
+function Dashboard({ accountNumber }: { accountNumber?: string | null }) {
   const [chosenSymbol, setChosenSymbol] = useState("");
   const account = usePolling<Account>("/api/account", 15_000);
   const positions = usePolling<{ positions: Position[] }>("/api/positions", 15_000);
@@ -86,11 +123,15 @@ export default function Home() {
         <h1>
           Test Money <span>Paper</span>
         </h1>
-        <p className="muted">
-          {scan.data
-            ? `Señales de las ${clockTime(scan.data.generated_at)}`
-            : scan.error || "Conectando con Alpaca…"}
-        </p>
+        <div className="topbar-meta">
+          <p className="muted">
+            {scan.data
+              ? `Señales de las ${clockTime(scan.data.generated_at)}`
+              : scan.error || "Conectando con Alpaca…"}
+          </p>
+          {accountNumber && <small>Cuenta Paper: {accountNumber}</small>}
+        </div>
+        <AuthActions />
       </header>
 
       {problems.map((problem) => (

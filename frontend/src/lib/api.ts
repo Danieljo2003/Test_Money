@@ -1,6 +1,7 @@
 "use client";
 
 import { useCallback, useEffect, useState, useSyncExternalStore } from "react";
+import { authClient } from "@/lib/auth/client";
 
 const apiBase =
   process.env.NEXT_PUBLIC_API_BASE_URL ?? "http://127.0.0.1:8000";
@@ -17,6 +18,11 @@ export type Account = {
   cash: number;
   equity: number;
   last_equity: number;
+};
+export type TradingAccountConnection = {
+  connected: boolean;
+  account_number?: string | null;
+  status?: string;
 };
 export type Position = {
   symbol: string;
@@ -98,9 +104,22 @@ export type Bar = {
 export type EquityPoint = { time: number; equity: number };
 
 async function request<T>(path: string, init?: RequestInit): Promise<T> {
+  const tokenResult = await authClient.token();
+  if (tokenResult.error) {
+    throw new Error(tokenResult.error.message || "No se pudo validar la sesión.");
+  }
+  const token = tokenResult.data?.token;
+  if (!token) throw new Error("Inicia sesión para consultar el backend.");
+  const headers = new Headers(init?.headers);
+  headers.set("Authorization", `Bearer ${token}`);
+
   let response: Response;
   try {
-    response = await fetch(`${apiBase}${path}`, { cache: "no-store", ...init });
+    response = await fetch(`${apiBase}${path}`, {
+      cache: "no-store",
+      ...init,
+      headers,
+    });
   } catch (error) {
     if (error instanceof DOMException && error.name === "AbortError") throw error;
     throw new Error(
