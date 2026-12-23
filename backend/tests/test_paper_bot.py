@@ -904,7 +904,7 @@ def intraday_bot(tmp_path, mocker):
     mocker.patch.object(
         bot,
         "_load_intraday_signal",
-        side_effect=lambda symbol, moment: (
+        side_effect=lambda strategy, symbol, moment: (
             signals[symbol],
             datetime.now(timezone.utc) - timedelta(minutes=5),
         ),
@@ -982,7 +982,7 @@ def test_shorts_need_their_conditions(intraday_bot, mocker, reason):
     if reason == "not_shortable":
         bot._shortable_symbols = frozenset()
     elif reason == "near_close":
-        bot._client.time_to_close = timedelta(minutes=50)
+        bot._client.time_to_close = timedelta(minutes=40)
     else:
         bot._persist_mode("trend")
         mocker.patch.object(bot, "_process_equity_breakouts", return_value=0)
@@ -1018,8 +1018,10 @@ def test_short_stays_open_until_the_price_crosses_the_day_average(intraday_bot, 
 
 
 @pytest.mark.parametrize("reason", ["near_close", "left_from_yesterday"])
-def test_intraday_positions_do_not_sleep_open(intraday_bot, mocker, reason):
+@pytest.mark.parametrize("mode", ["long_short", "candles"])
+def test_intraday_positions_do_not_sleep_open(intraday_bot, mocker, reason, mode):
     bot, _ = intraday_bot
+    bot._persist_mode(mode)
     bot._active_symbols = ("TSLA",)
     bot._run_cycle()
     hold_short(bot, mocker)
@@ -1035,3 +1037,21 @@ def test_intraday_positions_do_not_sleep_open(intraday_bot, mocker, reason):
     bot._run_cycle()
 
     assert bot._client.submitted_orders[0]["side"] == "buy"
+
+
+def test_candle_positions_ignore_the_day_average(intraday_bot, mocker):
+    bot, signals = intraday_bot
+    bot._persist_mode("candles")
+    bot._active_symbols = ("TSLA",)
+    bot._run_cycle()
+    hold_short(bot, mocker)
+    with Session(bot._engine) as session:
+        signal = session.query(TradingSignal).one()
+        assert signal.rationale.startswith("Velas de 5 minutos:")
+        signal.data_timestamp -= timedelta(seconds=30)
+        session.commit()
+    signals["TSLA"] = {**IMPULSE["short"], "close": 101.0}
+    bot._run_cycle()
+
+    assert bot._client.submitted_orders == []
+    assert bot._client.canceled_brackets == []
