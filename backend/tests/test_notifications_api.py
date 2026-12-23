@@ -105,3 +105,11 @@ def test_notification_endpoints_require_configured_api_key(
     )
 
     assert response.status_code == 503
+
+
+def test_trading_api_requires_login_while_health_remains_public(notification_client):
+    protected_response = notification_client.get("/api/account")
+    health_response = notification_client.get("/health")
+
+    assert protected_response.status_code == 401
+    assert health_response.status_code == 200

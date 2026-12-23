@@ -65,7 +65,10 @@ def test_model_rejects_insufficient_history_without_returning_fake_probability()
         train_calibrated_walk_forward_model(oscillating_bars(300))
 
 
-def test_ml_api_returns_oos_model_report_without_side_effects(mocker):
+def test_ml_api_returns_oos_model_report_without_side_effects(
+    mocker,
+    authenticated_api_headers,
+):
     mock_client = mocker.patch("app.main.AlpacaPaperClient")
     mock_client.return_value.get_historical_bars.return_value = {
         "symbol": "SPY",
@@ -87,6 +90,7 @@ def test_ml_api_returns_oos_model_report_without_side_effects(mocker):
         async with httpx.AsyncClient(
             transport=transport,
             base_url="http://test",
+            headers=authenticated_api_headers,
         ) as client:
             return await client.get("/api/ml/train/SPY?days=365&horizon=5")
 
