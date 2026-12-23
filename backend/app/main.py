@@ -29,7 +29,7 @@ from app.brokers.alpaca.client import (
     AlpacaPaperClient,
 )
 from app.brokers.alpaca.paper_trading import (
-    INTRADAY_MODE,
+    INTRADAY_STRATEGIES,
     PaperBotError,
     PaperTradingBot,
 )
@@ -51,7 +51,6 @@ from app.strategies.equity_breakout import (
     generate_equity_breakout_signal,
     regular_session_bars,
 )
-from app.strategies.intraday_impulse import generate_intraday_impulse_signal
 from app.strategies.trend_momentum import generate_trend_momentum_signal
 
 app = FastAPI(
@@ -80,8 +79,10 @@ class ResetEmergencyStopRequest(BaseModel):
 class AggressionLevelRequest(BaseModel):
     aggression_level: int = Field(ge=1, le=6)
 
+TradingMode = Literal["trend", "long_short", "candles"]
+
 class ModeRequest(BaseModel):
-    mode: Literal["trend", "long_short"]
+    mode: TradingMode
 
 def get_paper_bot() -> PaperTradingBot:
     global _paper_bot
@@ -224,15 +225,15 @@ def _scan_symbol(
             None,
         ),
         **(
-            generate_intraday_impulse_signal
-            if mode == INTRADAY_MODE
+            INTRADAY_STRATEGIES[mode].generate_signal
+            if mode in INTRADAY_STRATEGIES
             else generate_equity_breakout_signal
         )(bars, daily["bars"]),
     }
 
 @app.get("/api/scan/5min")
 def scan_five_minute_market(
-    mode: Literal["trend", "long_short"] = Query(default="trend"),
+    mode: TradingMode = Query(default="trend"),
 ) -> dict:
     """Qué ve el modo elegido en cada acción; no envía órdenes."""
     global _scan_cache

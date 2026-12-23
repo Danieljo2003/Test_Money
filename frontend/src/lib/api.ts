@@ -5,7 +5,7 @@ import { useCallback, useEffect, useState, useSyncExternalStore } from "react";
 const apiBase =
   process.env.NEXT_PUBLIC_API_BASE_URL ?? "http://127.0.0.1:8000";
 
-export type Mode = "trend" | "long_short";
+export type Mode = "trend" | "long_short" | "candles";
 export type Account = {
   status: string;
   cash: number;

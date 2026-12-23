@@ -3,6 +3,7 @@ import hashlib
 import logging
 import threading
 import time as time_module
+from collections.abc import Callable
 from dataclasses import dataclass, replace
 from datetime import date, datetime, time, timedelta, timezone
 from decimal import ROUND_DOWN, Decimal
@@ -48,7 +49,7 @@ from app.strategies.equity_breakout import (
     generate_equity_breakout_signal,
     parse_timestamp,
 )
-from app.strategies import intraday_impulse
+from app.strategies import candle_patterns, intraday_impulse
 from app.strategies.trend_momentum import generate_trend_momentum_signal
 
 
@@ -84,14 +85,43 @@ EQUITY_BREAKOUT_RISK = RiskConfig(
     max_total_exposure=1.0,
 )
 INTRADAY_ORDER_TYPE = "intraday_bracket"
-INTRADAY_RISK = replace(EQUITY_BREAKOUT_RISK, max_trades_per_day=10)
+
+
+@dataclass(frozen=True)
+class IntradayStrategy:
+    rationale_prefix: str
+    generate_signal: Callable[..., dict[str, Any]]
+    exits_on_day_average: bool
+    risk: RiskConfig
+
+
 # Modos que se eligen en el panel. Solo cambian las compras y ventas nuevas: las
 # posiciones abiertas terminan con las reglas con que se abrieron.
 TREND_MODE = "trend"
 INTRADAY_MODE = "long_short"
+CANDLES_MODE = "candles"
 TRADING_MODES = {
     TREND_MODE: "Tendencia: ruptura de máximos en velas de 5 minutos.",
     INTRADAY_MODE: "Sube o baja: impulso del día en largo y en corto.",
+    CANDLES_MODE: "Velas: patrones de velas de 5 minutos en largo y en corto.",
+}
+# Modos que abren y cierran el mismo día, en largo y en corto.
+INTRADAY_STRATEGIES = {
+    INTRADAY_MODE: IntradayStrategy(
+        rationale_prefix=intraday_impulse.RATIONALE_PREFIX,
+        generate_signal=intraday_impulse.generate_intraday_impulse_signal,
+        exits_on_day_average=True,
+        risk=replace(EQUITY_BREAKOUT_RISK, max_trades_per_day=10),
+    ),
+    CANDLES_MODE: IntradayStrategy(
+        rationale_prefix=candle_patterns.RATIONALE_PREFIX,
+        generate_signal=candle_patterns.generate_candle_pattern_signal,
+        exits_on_day_average=False,
+        # Es el modo más arriesgado: en la simulación llegó a caer 28%.
+        risk=replace(
+            EQUITY_BREAKOUT_RISK, max_trades_per_day=15, max_drawdown=0.35
+        ),
+    ),
 }
 MODE_STRATEGY_PREFIX = "bot_mode_"
 # Con el efectivo casi agotado no vale la pena abrir una posición diminuta.
@@ -1096,6 +1126,7 @@ class PaperTradingBot:
 
     def _load_intraday_signal(
         self,
+        strategy: IntradayStrategy,
         symbol: str,
         now: datetime,
     ) -> tuple[dict[str, Any], datetime] | None:
@@ -1109,12 +1140,13 @@ class PaperTradingBot:
             days=DAILY_HISTORY_DAYS,
         )
         return (
-            intraday_impulse.generate_intraday_impulse_signal(bars, daily["bars"]),
+            strategy.generate_signal(bars, daily["bars"]),
             parse_timestamp(bars[-1]["timestamp"]),
         )
 
     def _process_intraday_entries(
         self,
+        strategy: IntradayStrategy,
         *,
         account: PaperAccountSnapshot,
         positions: list[dict[str, Any]],
@@ -1125,13 +1157,13 @@ class PaperTradingBot:
         """Abre largos o cortos con la última vela; devuelve cuántos abrió."""
         busy = {item["symbol"] for item in (*positions, *open_orders)}
         open_count = len({item["symbol"] for item in positions})
-        if open_count >= INTRADAY_RISK.max_open_positions:
+        if open_count >= strategy.risk.max_open_positions:
             return 0
         candidates = []
         for symbol in self._active_symbols:
             if symbol in busy:
                 continue
-            loaded = self._load_intraday_signal(symbol, now)
+            loaded = self._load_intraday_signal(strategy, symbol, now)
             if loaded is None or loaded[0]["direction"] == "none":
                 continue
             signal, bar_time = loaded
@@ -1143,7 +1175,7 @@ class PaperTradingBot:
             if bar_age <= MAX_BAR_AGE_SECONDS:
                 candidates.append((-signal["strength"], symbol, signal, bar_time))
 
-        risk_manager = RiskManager(INTRADAY_RISK)
+        risk_manager = RiskManager(strategy.risk)
         exposure = sum(abs(float(item["market_value"])) for item in positions)
         opened = 0
         for _, symbol, signal, bar_time in sorted(candidates, key=lambda item: item[:2]):
@@ -1210,7 +1242,7 @@ class PaperTradingBot:
                 stop=stop,
                 target=target,
                 bar_timestamp=bar_time,
-                rationale=f"{intraday_impulse.RATIONALE_PREFIX} {signal['reason']}",
+                rationale=f"{strategy.rationale_prefix} {signal['reason']}",
                 order_type=INTRADAY_ORDER_TYPE,
             ):
                 continue
@@ -1270,7 +1302,10 @@ class PaperTradingBot:
         ):
             exit_reason = "session_end"
         else:
-            loaded = self._load_intraday_signal(symbol, now)
+            strategy = signal["intraday_strategy"]
+            if not strategy.exits_on_day_average:
+                return
+            loaded = self._load_intraday_signal(strategy, symbol, now)
             if (
                 loaded is None
                 or loaded[1] <= opened_at
@@ -1332,8 +1367,9 @@ class PaperTradingBot:
                 filled,
                 or_(
                     TradingSignal.rationale.startswith(RATIONALE_PREFIX),
-                    TradingSignal.rationale.startswith(
-                        intraday_impulse.RATIONALE_PREFIX
+                    *(
+                        TradingSignal.rationale.startswith(item.rationale_prefix)
+                        for item in INTRADAY_STRATEGIES.values()
                     ),
                 ),
             )
@@ -1354,8 +1390,13 @@ class PaperTradingBot:
                 "direction": signal.direction,
                 "status": signal.status,
                 "is_breakout": signal.rationale.startswith(RATIONALE_PREFIX),
-                "is_intraday": signal.rationale.startswith(
-                    intraday_impulse.RATIONALE_PREFIX
+                "intraday_strategy": next(
+                    (
+                        item
+                        for item in INTRADAY_STRATEGIES.values()
+                        if signal.rationale.startswith(item.rationale_prefix)
+                    ),
+                    None,
                 ),
                 "data_timestamp": signal.data_timestamp,
                 "entry_price": (
@@ -1482,7 +1523,7 @@ class PaperTradingBot:
                 "direction": signal.direction,
                 "status": signal.status,
                 "is_breakout": False,
-                "is_intraday": False,
+                "intraday_strategy": None,
                 "entry_price": entry,
                 "stop_loss": stop,
                 "take_profit": target,
@@ -1786,7 +1827,7 @@ class PaperTradingBot:
                 symbol,
                 include_filled=symbol in CRYPTO_SCANNER_SYMBOLS,
             )
-            if symbol in open_symbols and not (signal and signal["is_intraday"]):
+            if symbol in open_symbols and not (signal and signal["intraday_strategy"]):
                 continue
             if signal is None and symbol == "SPY" and side == "long" and market_open:
                 signal = self._adopt_test_spy_position(position, broker_orders, now)
@@ -1798,7 +1839,7 @@ class PaperTradingBot:
             if signal["status"] != "managed_position":
                 continue
 
-            if signal["is_intraday"]:
+            if signal["intraday_strategy"]:
                 if market_open and side == signal["direction"]:
                     self._manage_intraday_position(
                         position=position,
@@ -2077,7 +2118,11 @@ class PaperTradingBot:
         broker_orders = self._client.get_recent_orders(days=30)
         self._reconcile_orders(broker_orders)
         self._close_orphan_signals(positions)
-        self._last_decision = "Ciclo completado; no hubo señal válida para operar."
+        self._last_decision = (
+            "Revisó el mercado; ninguna acción da señal todavía."
+            if clock["is_open"]
+            else "Mercado cerrado; espera la próxima sesión."
+        )
         self._manage_open_positions(
             positions=positions,
             open_orders=open_orders,
@@ -2107,10 +2152,11 @@ class PaperTradingBot:
         mode = self._current_mode()
         if (
             clock["is_open"]
-            and mode == INTRADAY_MODE
+            and mode in INTRADAY_STRATEGIES
             and time_to_close > intraday_impulse.MINIMUM_TIME_TO_CLOSE
         ):
             if self._process_intraday_entries(
+                INTRADAY_STRATEGIES[mode],
                 account=account,
                 positions=positions,
                 open_orders=open_orders,

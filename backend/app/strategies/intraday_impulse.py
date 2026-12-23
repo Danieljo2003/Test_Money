@@ -7,7 +7,7 @@ posiciones de un día para otro.
 """
 
 from collections.abc import Sequence
-from datetime import time, timedelta
+from datetime import date, time, timedelta
 from typing import Any
 
 from app.strategies.equity_breakout import (
@@ -26,9 +26,33 @@ TARGET_ATR = 1.0
 # Inicio de la primera y la última vela que pueden abrir una operación.
 FIRST_ENTRY_CANDLE = time(9, 55)
 LAST_ENTRY_CANDLE = time(14, 25)
-MINIMUM_TIME_TO_CLOSE = timedelta(hours=1)
+MINIMUM_TIME_TO_CLOSE = timedelta(minutes=45)
 # El ciclo de las 15:55 debe alcanzar a cerrar todo.
 CLOSE_BEFORE_SESSION_END = timedelta(minutes=6)
+
+
+def volume_weighted_average(
+    intraday_bars: Sequence[dict[str, Any]],
+    day: date,
+) -> float:
+    """Promedio del día ponderado por volumen (VWAP) hasta la última vela."""
+    session = [
+        bar
+        for bar in intraday_bars
+        if parse_timestamp(bar["timestamp"]).astimezone(NEW_YORK).date() == day
+    ]
+    volume = sum(float(bar["volume"]) for bar in session)
+    if volume <= 0:
+        return float(intraday_bars[-1]["close"])
+    return (
+        sum(
+            (float(bar["high"]) + float(bar["low"]) + float(bar["close"]))
+            / 3
+            * float(bar["volume"])
+            for bar in session
+        )
+        / volume
+    )
 
 
 def generate_intraday_impulse_signal(
@@ -49,25 +73,8 @@ def generate_intraday_impulse_signal(
     if len(daily) <= ATR_SESSIONS:
         return {**result, "reason": "Historial diario insuficiente."}
 
-    session = [
-        bar
-        for bar in intraday_bars
-        if parse_timestamp(bar["timestamp"]).astimezone(NEW_YORK).date()
-        == moment.date()
-    ]
-    volume = sum(float(bar["volume"]) for bar in session)
     close = float(latest["close"])
-    day_average = (
-        sum(
-            (float(bar["high"]) + float(bar["low"]) + float(bar["close"]))
-            / 3
-            * float(bar["volume"])
-            for bar in session
-        )
-        / volume
-        if volume > 0
-        else close
-    )
+    day_average = volume_weighted_average(intraday_bars, moment.date())
     previous_close = float(daily[-1]["close"])
     atr = daily_atr(daily)
     result.update(

@@ -3,6 +3,13 @@
 import type { Mode, ScanEntry } from "@/lib/api";
 import { money, percent, signedPercent, tone } from "@/lib/format";
 
+const HINTS: Record<Mode, string> = {
+  trend: "Compra al pasar el borde derecho, vende al pasar el izquierdo.",
+  long_short:
+    "Apuesta a que sube al pasar el borde derecho y a que baja al pasar el izquierdo.",
+  candles: "Qué patrón formó la última vela de 5 minutos de cada acción.",
+};
+
 function describeImpulse(entry: ScanEntry, held: boolean) {
   const { close = 0, entry_level: up = 0, exit_level: down = 0 } = entry;
   if (held) return "Operación abierta";
@@ -15,6 +22,12 @@ function describeImpulse(entry: ScanEntry, held: boolean) {
 }
 
 export function describe(entry: ScanEntry, held: boolean, mode: Mode) {
+  if (mode === "candles") {
+    if (held) return "Operación abierta";
+    if (entry.direction === "long") return `Señal al alza: ${entry.reason}`;
+    if (entry.direction === "short") return `Señal a la baja: ${entry.reason}`;
+    return entry.reason;
+  }
   if (entry.close === undefined || !entry.entry_level || !entry.exit_level) {
     return entry.reason;
   }
@@ -85,9 +98,7 @@ export function Watchlist({
       <div className="panel-head">
         <div>
           <h2>Qué vigila el bot</h2>
-          <p className="muted">{mode === "trend"
-              ? "Compra al pasar el borde derecho, vende al pasar el izquierdo."
-              : "Apuesta a que sube al pasar el borde derecho y a que baja al pasar el izquierdo."}</p>
+          <p className="muted">{HINTS[mode]}</p>
         </div>
       </div>
       {!entries && <p className="empty">{error || "Analizando las 9 acciones…"}</p>}

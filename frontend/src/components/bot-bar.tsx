@@ -15,6 +15,7 @@ type Question = {
 const MODES: { value: Mode; label: string }[] = [
   { value: "trend", label: "Tendencia" },
   { value: "long_short", label: "Sube o baja" },
+  { value: "candles", label: "Velas" },
 ];
 
 const RISK_LEVELS = ["0.05%", "0.10%", "0.15%", "0.20%", "0.25%", "1.00%"];
@@ -69,7 +70,7 @@ export function BotBar({
   function askToStart() {
     ask({
       title: "Iniciar el bot en Paper",
-      body: `Modo ${status?.mode === "long_short" ? "Sube o baja" : "Tendencia"}. Enviará órdenes con dinero simulado: hasta ${percent(status?.max_asset_exposure ?? 0.2)} de la cuenta por acción y ${status?.max_open_positions ?? 5} posiciones a la vez. Antes de seguir, confirma que nadie más tenga el bot corriendo con esta misma cuenta.`,
+      body: `Modo ${MODES.find((item) => item.value === status?.mode)?.label}. Enviará órdenes con dinero simulado: hasta ${percent(status?.max_asset_exposure ?? 0.2)} de la cuenta por acción y ${status?.max_open_positions ?? 5} posiciones a la vez. Antes de seguir, confirma que nadie más tenga el bot corriendo con esta misma cuenta.`,
       confirm: "Iniciar Paper",
       action: async () => {
         if ("Notification" in window && Notification.permission === "default") {

@@ -1,44 +1,88 @@
 import type { Mode } from "@/lib/api";
 
-const LIMITS =
-  "si pierde 3% en el día, 6% en la semana o 25% desde su punto más alto.";
+const TITLES: Record<Mode, string> = {
+  trend: "Tendencia",
+  long_short: "Sube o baja",
+  candles: "Velas",
+};
+
+const RULES: Record<Mode, { title: string; text: string }[]> = {
+  trend: [
+    {
+      title: "Compra",
+      text: "cuando una vela de 5 minutos cierra sobre el máximo de 20 sesiones y el precio está sobre su promedio de 50 días.",
+    },
+    {
+      title: "Vende",
+      text: "cuando una vela cierra bajo el mínimo de 10 sesiones o toca el stop, que queda guardado en Alpaca.",
+    },
+    {
+      title: "Deja de comprar",
+      text: "si pierde 3% en el día, 6% en la semana o 25% desde su punto más alto.",
+    },
+  ],
+  long_short: [
+    {
+      title: "Abre",
+      text: "a favor de una acción que sube o baja más que su movimiento diario normal.",
+    },
+    {
+      title: "Cierra",
+      text: "al llegar al objetivo o al stop, si cruza el promedio del día o antes de que cierre el mercado. El objetivo es el doble del stop.",
+    },
+    {
+      title: "Deja de operar",
+      text: "al llegar a 10 operaciones en el día, o si pierde 3% en el día, 6% en la semana o 25% desde su punto más alto.",
+    },
+  ],
+  candles: [
+    {
+      title: "Lee",
+      text: "envolventes, martillos, estrellas, tres velas seguidas, velas de cuerpo completo y rupturas de vela interior.",
+    },
+    {
+      title: "Abre",
+      text: "al alza si el patrón es alcista y el precio está sobre el promedio del día, y a la baja en el caso contrario.",
+    },
+    {
+      title: "Cierra",
+      text: "al llegar al objetivo o al stop, o antes de que cierre el mercado. El objetivo es el doble del stop.",
+    },
+    {
+      title: "Deja de operar",
+      text: "al llegar a 15 operaciones en el día, o si pierde 3% en el día, 6% en la semana o 35% desde su punto más alto.",
+    },
+  ],
+};
+
+const SIMULATION = [
+  { name: "Tendencia", yearly: "14.7%", drawdown: "22.7%", trades: "37" },
+  { name: "Sube o baja", yearly: "-1.6%", drawdown: "10.5%", trades: "666" },
+  { name: "Velas", yearly: "3.3%", drawdown: "14.2%", trades: "1,633" },
+  { name: "Comprar SPY y esperar", yearly: "16.9%", drawdown: "18.7%", trades: "1" },
+];
+
+const WARNINGS: Record<Mode, string> = {
+  trend: "",
+  long_short:
+    " Este modo pierde en la simulación: úsalo para ver operaciones más seguido, no para ganar más.",
+  candles:
+    " Este modo casi empata: si los costos reales son 50% mayores que los estimados, pierde. En 2017-2021 llegó a caer 27.6%.",
+};
 
 export function Rules({ mode }: { mode: Mode }) {
-  const isTrend = mode === "trend";
   return (
     <section className="panel rules">
       <div className="panel-head">
-        <h2>Cómo opera el modo {isTrend ? "Tendencia" : "Sube o baja"}</h2>
+        <h2>Cómo opera el modo {TITLES[mode]}</h2>
       </div>
-      {isTrend ? (
-        <ul>
-          <li>
-            <strong>Compra</strong> cuando una vela de 5 minutos cierra sobre el máximo de 20
-            sesiones y el precio está sobre su promedio de 50 días.
+      <ul>
+        {RULES[mode].map((rule) => (
+          <li key={rule.title}>
+            <strong>{rule.title}</strong> {rule.text}
           </li>
-          <li>
-            <strong>Vende</strong> cuando una vela cierra bajo el mínimo de 10 sesiones o toca el
-            stop, que queda guardado en Alpaca.
-          </li>
-          <li>
-            <strong>Deja de comprar</strong> {LIMITS}
-          </li>
-        </ul>
-      ) : (
-        <ul>
-          <li>
-            <strong>Apuesta a que sube</strong> cuando una acción sube más que su movimiento diario
-            normal, y <strong>a que baja</strong> cuando baja más que eso.
-          </li>
-          <li>
-            <strong>Cierra</strong> al llegar al objetivo o al stop, si cruza el promedio del día o
-            antes de que cierre el mercado. El objetivo es el doble del stop.
-          </li>
-          <li>
-            <strong>Deja de operar</strong> al llegar a 10 operaciones en el día o {LIMITS}
-          </li>
-        </ul>
-      )}
+        ))}
+      </ul>
       <h3>Simulación de 2024 a 2026</h3>
       <div className="table-scroll">
         <table>
@@ -51,31 +95,20 @@ export function Rules({ mode }: { mode: Mode }) {
             </tr>
           </thead>
           <tbody>
-            <tr>
-              <td>Tendencia</td>
-              <td className="right">14.4%</td>
-              <td className="right">22.3%</td>
-              <td className="right">37</td>
-            </tr>
-            <tr>
-              <td>Sube o baja</td>
-              <td className="right">-1.5%</td>
-              <td className="right">10.7%</td>
-              <td className="right">668</td>
-            </tr>
-            <tr>
-              <td>Comprar SPY y esperar</td>
-              <td className="right">16.9%</td>
-              <td className="right">18.7%</td>
-              <td className="right">1</td>
-            </tr>
+            {SIMULATION.map((row) => (
+              <tr key={row.name}>
+                <td>{row.name}</td>
+                <td className="right">{row.yearly}</td>
+                <td className="right">{row.drawdown}</td>
+                <td className="right">{row.trades}</td>
+              </tr>
+            ))}
           </tbody>
         </table>
       </div>
       <p className="muted">
         Con costos incluidos. Son datos pasados y no aseguran ganancias.
-        {!isTrend &&
-          " Este modo pierde en la simulación: úsalo para ver operaciones más seguido, no para ganar más."}
+        {WARNINGS[mode]}
       </p>
     </section>
   );
