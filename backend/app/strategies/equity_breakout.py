@@ -69,7 +69,8 @@ def sessions_before(
     ]
 
 
-def _daily_atr(frame: pd.DataFrame) -> float:
+def daily_atr(daily_bars: Sequence[dict[str, Any]]) -> float:
+    frame = pd.DataFrame(daily_bars)
     previous_close = frame["close"].shift()
     true_range = pd.concat(
         [
@@ -114,9 +115,10 @@ def generate_equity_breakout_signal(
     close = float(latest["close"])
     entry_level = max(float(bar["high"]) for bar in intraday_bars[-ENTRY_CANDLES - 1 : -1])
     exit_level = min(float(bar["low"]) for bar in intraday_bars[-EXIT_CANDLES - 1 : -1])
-    daily_frame = pd.DataFrame(daily)
-    trend_average = float(daily_frame["close"].tail(TREND_SESSIONS).mean())
-    stop_distance = STOP_ATR_MULTIPLE * _daily_atr(daily_frame)
+    trend_average = (
+        sum(float(bar["close"]) for bar in daily[-TREND_SESSIONS:]) / TREND_SESSIONS
+    )
+    stop_distance = STOP_ATR_MULTIPLE * daily_atr(daily)
     result.update(
         {
             "close": close,

@@ -3,7 +3,7 @@ import hashlib
 import logging
 import threading
 import time as time_module
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import date, datetime, time, timedelta, timezone
 from decimal import ROUND_DOWN, Decimal
 from math import isfinite
@@ -22,7 +22,13 @@ from app.brokers.alpaca.client import (
     PaperAccountSnapshot,
 )
 from app.core.config import Settings
-from app.database.models import BotControl, Order, RiskEvent, TradingSignal
+from app.database.models import (
+    BotControl,
+    Order,
+    RiskEvent,
+    Strategy,
+    TradingSignal,
+)
 from app.database.session import create_database_engine
 from app.news.sentiment import analyze_news_article, deduplicate_articles
 from app.risk.manager import RiskConfig, RiskContext, RiskManager
@@ -35,12 +41,14 @@ from app.strategies.crypto_trend import (
 from app.strategies.equity_breakout import (
     DAILY_HISTORY_DAYS,
     INTRADAY_HISTORY_DAYS,
+    NEW_YORK,
     RATIONALE_PREFIX,
     TIMEFRAME,
     completed_intraday_bars,
     generate_equity_breakout_signal,
     parse_timestamp,
 )
+from app.strategies import intraday_impulse
 from app.strategies.trend_momentum import generate_trend_momentum_signal
 
 
@@ -75,6 +83,17 @@ EQUITY_BREAKOUT_RISK = RiskConfig(
     max_asset_exposure=0.20,
     max_total_exposure=1.0,
 )
+INTRADAY_ORDER_TYPE = "intraday_bracket"
+INTRADAY_RISK = replace(EQUITY_BREAKOUT_RISK, max_trades_per_day=10)
+# Modos que se eligen en el panel. Solo cambian las compras y ventas nuevas: las
+# posiciones abiertas terminan con las reglas con que se abrieron.
+TREND_MODE = "trend"
+INTRADAY_MODE = "long_short"
+TRADING_MODES = {
+    TREND_MODE: "Tendencia: ruptura de máximos en velas de 5 minutos.",
+    INTRADAY_MODE: "Sube o baja: impulso del día en largo y en corto.",
+}
+MODE_STRATEGY_PREFIX = "bot_mode_"
 # Con el efectivo casi agotado no vale la pena abrir una posición diminuta.
 MINIMUM_POSITION_FRACTION = 0.2
 EXIT_ORDER_TYPES = ("market_exit", "crypto_market_exit")
@@ -136,6 +155,7 @@ class PaperTradingBot:
         self._last_decision: str = "El bot está pausado."
         self._last_order: dict[str, Any] | None = None
         self._active_symbols: tuple[str, ...] = ()
+        self._shortable_symbols: frozenset[str] = frozenset()
         self._active_crypto_symbols: tuple[str, ...] = ()
         self._crypto_asset_specs: dict[str, dict[str, Any]] = {}
 
@@ -216,6 +236,47 @@ class PaperTradingBot:
         self._last_decision = (
             f"Nivel {aggression_level} guardado; el bot continúa pausado."
         )
+        return self.status()
+
+    def _current_mode(self) -> str:
+        with Session(self._engine) as session:
+            name = session.scalar(
+                select(Strategy.name)
+                .where(
+                    Strategy.name.startswith(MODE_STRATEGY_PREFIX, autoescape=True),
+                    Strategy.is_active,
+                )
+                .limit(1)
+            )
+        mode = (name or "").removeprefix(MODE_STRATEGY_PREFIX)
+        return mode if mode in TRADING_MODES else TREND_MODE
+
+    def _persist_mode(self, mode: str) -> None:
+        with Session(self._engine) as session:
+            stored = {
+                item.name: item
+                for item in session.scalars(
+                    select(Strategy).where(
+                        Strategy.name.startswith(MODE_STRATEGY_PREFIX, autoescape=True)
+                    )
+                )
+            }
+            for key, description in TRADING_MODES.items():
+                name = f"{MODE_STRATEGY_PREFIX}{key}"
+                item = stored.get(name)
+                if item is None:
+                    item = Strategy(name=name, description=description, parameters={})
+                    session.add(item)
+                item.is_active = key == mode
+            session.commit()
+
+    async def set_mode(self, mode: str) -> dict[str, Any]:
+        if self._armed.is_set():
+            raise PaperBotError("Pausa el bot antes de cambiar de modo.")
+        if mode not in TRADING_MODES:
+            raise ValueError(f"Modo no permitido; opciones: {', '.join(TRADING_MODES)}")
+        await asyncio.to_thread(self._persist_mode, mode)
+        self._last_decision = "Modo guardado; el bot continúa pausado."
         return self.status()
 
     def _set_emergency_stop(self, active: bool) -> None:
@@ -1033,12 +1094,249 @@ class PaperTradingBot:
             bought += 1
         return bought
 
+    def _load_intraday_signal(
+        self,
+        symbol: str,
+        now: datetime,
+    ) -> tuple[dict[str, Any], datetime] | None:
+        intraday = self._client.get_historical_bars(symbol, timeframe=TIMEFRAME, days=5)
+        bars = completed_intraday_bars(intraday["bars"], now)
+        if not bars:
+            return None
+        daily = self._client.get_historical_bars(
+            symbol,
+            timeframe="1Day",
+            days=DAILY_HISTORY_DAYS,
+        )
+        return (
+            intraday_impulse.generate_intraday_impulse_signal(bars, daily["bars"]),
+            parse_timestamp(bars[-1]["timestamp"]),
+        )
+
+    def _process_intraday_entries(
+        self,
+        *,
+        account: PaperAccountSnapshot,
+        positions: list[dict[str, Any]],
+        open_orders: list[dict[str, Any]],
+        risk_state: RiskState,
+        now: datetime,
+    ) -> int:
+        """Abre largos o cortos con la última vela; devuelve cuántos abrió."""
+        busy = {item["symbol"] for item in (*positions, *open_orders)}
+        open_count = len({item["symbol"] for item in positions})
+        if open_count >= INTRADAY_RISK.max_open_positions:
+            return 0
+        candidates = []
+        for symbol in self._active_symbols:
+            if symbol in busy:
+                continue
+            loaded = self._load_intraday_signal(symbol, now)
+            if loaded is None or loaded[0]["direction"] == "none":
+                continue
+            signal, bar_time = loaded
+            if signal["direction"] == "short" and not (
+                account.shorting_enabled and symbol in self._shortable_symbols
+            ):
+                continue
+            bar_age = (now - (bar_time + timedelta(minutes=5))).total_seconds()
+            if bar_age <= MAX_BAR_AGE_SECONDS:
+                candidates.append((-signal["strength"], symbol, signal, bar_time))
+
+        risk_manager = RiskManager(INTRADAY_RISK)
+        exposure = sum(abs(float(item["market_value"])) for item in positions)
+        opened = 0
+        for _, symbol, signal, bar_time in sorted(candidates, key=lambda item: item[:2]):
+            if not self._armed.is_set():
+                break
+            side = signal["direction"]
+            latest_trade = self._client.get_latest_trade(symbol)
+            trade_age = (
+                datetime.now(timezone.utc) - parse_timestamp(latest_trade["timestamp"])
+            ).total_seconds()
+            if not 0 <= trade_age <= MAX_TRADE_AGE_SECONDS:
+                self._log_decision(
+                    symbol=symbol,
+                    decision="blocked",
+                    reason="El último precio IEX no es suficientemente reciente.",
+                    details={"data_age_seconds": trade_age},
+                )
+                continue
+            entry = float(latest_trade["price"])
+            stop = round(entry + signal["stop_loss"] - signal["entry_price"], 2)
+            target = round(entry + signal["take_profit"] - signal["entry_price"], 2)
+            with Session(self._engine) as session:
+                trades_today = self._orders_today(session, now, (INTRADAY_ORDER_TYPE,))
+            decision = risk_manager.evaluate(
+                symbol=symbol,
+                side=side,
+                entry_price=entry,
+                stop_loss=stop,
+                take_profit=target,
+                context=RiskContext(
+                    equity=account.equity,
+                    # Lo recibido por un corto suma al efectivo, pero no es
+                    # dinero libre: se cuenta la exposición de ambos lados.
+                    buying_power=max(
+                        min(account.buying_power, account.equity - exposure), 0.0
+                    ),
+                    daily_pnl=account.equity - account.last_equity,
+                    weekly_pnl=risk_state.weekly_pnl,
+                    high_watermark=risk_state.high_watermark,
+                    trades_today=trades_today,
+                    open_positions=open_count,
+                    asset_exposure=0.0,
+                    total_exposure=exposure,
+                    data_age_seconds=trade_age,
+                    kill_switch_active=risk_state.emergency_stop,
+                ),
+            )
+            if not decision["allowed"]:
+                self._log_decision(
+                    symbol=symbol,
+                    decision="blocked",
+                    reason=str(decision["reason"]),
+                    details={"risk": decision},
+                )
+                continue
+            quantity = int(decision["quantity"])
+            client_order_id = self._client_order_id(symbol, side, bar_time)
+            if not self._register_order(
+                client_order_id=client_order_id,
+                symbol=symbol,
+                side=side,
+                quantity=quantity,
+                entry=entry,
+                stop=stop,
+                target=target,
+                bar_timestamp=bar_time,
+                rationale=f"{intraday_impulse.RATIONALE_PREFIX} {signal['reason']}",
+                order_type=INTRADAY_ORDER_TYPE,
+            ):
+                continue
+            try:
+                result = self._client.submit_protected_market_order(
+                    symbol=symbol,
+                    side=side,
+                    quantity=quantity,
+                    stop_loss=stop,
+                    take_profit=target,
+                    client_order_id=client_order_id,
+                )
+            except AlpacaConnectionError as exc:
+                self._update_order(
+                    client_order_id,
+                    status="submission_unknown",
+                    signal_status="review_required",
+                )
+                raise PaperBotError(str(exc)) from exc
+            self._update_order(
+                client_order_id,
+                status=result["status"],
+                broker_order_id=result["id"],
+                signal_status="submitted",
+            )
+            self._last_order = result
+            self._last_decision = (
+                f"{symbol}: apuesta a que {'sube' if side == 'long' else 'baja'}."
+            )
+            self._notify(
+                "Largo Paper" if side == "long" else "Corto Paper",
+                f"{symbol} × {quantity} a ~{entry}. Stop {stop:.2f}, "
+                f"objetivo {target:.2f}.",
+            )
+            exposure += float(decision["notional"])
+            open_count += 1
+            open_orders.append({"symbol": symbol})
+            opened += 1
+        return opened
+
+    def _manage_intraday_position(
+        self,
+        *,
+        position: dict[str, Any],
+        signal: dict[str, Any],
+        time_to_close: timedelta,
+        now: datetime,
+    ) -> None:
+        """Cierra lo que Alpaca no puede: cruce del promedio y fin de sesión."""
+        symbol = position["symbol"]
+        opened_at = signal["data_timestamp"]
+        if opened_at.tzinfo is None:
+            opened_at = opened_at.replace(tzinfo=timezone.utc)
+        if (
+            time_to_close <= intraday_impulse.CLOSE_BEFORE_SESSION_END
+            or opened_at.astimezone(NEW_YORK).date() < now.astimezone(NEW_YORK).date()
+        ):
+            exit_reason = "session_end"
+        else:
+            loaded = self._load_intraday_signal(symbol, now)
+            if (
+                loaded is None
+                or loaded[1] <= opened_at
+                or not intraday_impulse.crossed_day_average(
+                    loaded[0], signal["direction"]
+                )
+            ):
+                return
+            exit_reason = "day_average_crossed"
+
+        with Session(self._engine) as session:
+            broker_order_id = session.scalar(
+                select(Order.broker_order_id).where(
+                    Order.signal_id == signal["id"],
+                    Order.order_type == INTRADAY_ORDER_TYPE,
+                )
+            )
+        if broker_order_id is None:
+            raise PaperBotError(f"No se encontró la orden de entrada de {symbol}.")
+        for attempt in range(CANCEL_CONFIRMATION_ATTEMPTS):
+            if self._client.cancel_bracket_exits(broker_order_id):
+                break
+            if attempt < CANCEL_CONFIRMATION_ATTEMPTS - 1:
+                time_module.sleep(1)
+        else:
+            self._log_decision(
+                symbol=symbol,
+                decision="blocked",
+                reason=f"Salida de {symbol} en espera: Alpaca sigue cancelando el stop.",
+            )
+            return
+        # El stop o el objetivo pudo ejecutarse mientras se cancelaba.
+        quantity = next(
+            (
+                abs(float(item["quantity"]))
+                for item in self._client.get_positions()
+                if item["symbol"] == symbol
+                and str(item["side"]).lower() == signal["direction"]
+            ),
+            None,
+        )
+        if quantity is None:
+            return
+        self._submit_position_exit(
+            symbol=symbol,
+            quantity=quantity,
+            signal_id=signal["id"],
+            reason=exit_reason,
+            timestamp=now.replace(second=0, microsecond=0),
+            side="sell" if signal["direction"] == "long" else "buy",
+        )
+
     def _active_signal(self, symbol: str, *, include_filled: bool) -> dict[str, Any] | None:
         active = TradingSignal.status.in_(("managed_position", "exit_pending"))
         filled = TradingSignal.status == "filled"
         if not include_filled:
-            # Las bracket de acciones ya las gestiona Alpaca; las rupturas no.
-            filled = and_(filled, TradingSignal.rationale.startswith(RATIONALE_PREFIX))
+            # Las bracket de la señal antigua las gestiona Alpaca por completo.
+            filled = and_(
+                filled,
+                or_(
+                    TradingSignal.rationale.startswith(RATIONALE_PREFIX),
+                    TradingSignal.rationale.startswith(
+                        intraday_impulse.RATIONALE_PREFIX
+                    ),
+                ),
+            )
         with Session(self._engine) as session:
             signal = session.scalar(
                 select(TradingSignal)
@@ -1056,6 +1354,10 @@ class PaperTradingBot:
                 "direction": signal.direction,
                 "status": signal.status,
                 "is_breakout": signal.rationale.startswith(RATIONALE_PREFIX),
+                "is_intraday": signal.rationale.startswith(
+                    intraday_impulse.RATIONALE_PREFIX
+                ),
+                "data_timestamp": signal.data_timestamp,
                 "entry_price": (
                     float(signal.entry_price) if signal.entry_price is not None else None
                 ),
@@ -1180,6 +1482,7 @@ class PaperTradingBot:
                 "direction": signal.direction,
                 "status": signal.status,
                 "is_breakout": False,
+                "is_intraday": False,
                 "entry_price": entry,
                 "stop_loss": stop,
                 "take_profit": target,
@@ -1209,6 +1512,7 @@ class PaperTradingBot:
         signal_id: int,
         reason: str,
         timestamp: datetime,
+        side: str = "sell",
     ) -> None:
         is_crypto = symbol in CRYPTO_SCANNER_SYMBOLS
         client_order_id = self._exit_order_id(symbol, reason, timestamp)
@@ -1217,7 +1521,7 @@ class PaperTradingBot:
             client_order_id=client_order_id,
             signal_id=signal_id,
             symbol=symbol,
-            side="sell",
+            side=side,
             quantity=quantity,
             reason=reason,
             order_type=order_type,
@@ -1234,7 +1538,7 @@ class PaperTradingBot:
             result = self._client.submit_market_order(
                 symbol=symbol,
                 quantity=quantity,
-                side="sell",
+                side=side,
                 client_order_id=client_order_id,
                 crypto=is_crypto,
             )
@@ -1254,7 +1558,10 @@ class PaperTradingBot:
         )
         self._last_order = result
         self._last_decision = f"Salida Paper enviada para {symbol}: {reason}."
-        self._notify("Venta Paper", f"{symbol} × {quantity}. Motivo: {reason}.")
+        self._notify(
+            "Venta Paper" if side == "sell" else "Cierre de corto Paper",
+            f"{symbol} × {quantity}. Motivo: {reason}.",
+        )
 
     def _crypto_spec(self, symbol: str) -> dict[str, Any]:
         return self._crypto_asset_specs.get(symbol, {})
@@ -1450,9 +1757,18 @@ class PaperTradingBot:
         broker_orders: list[dict[str, Any]],
         market_open: bool,
         now: datetime,
+        time_to_close: timedelta = timedelta(hours=6),
     ) -> None:
         protective_orders: dict[str, list[dict[str, Any]]] = {}
         open_symbols = set()
+        # El stop y el objetivo de una bracket siguen abiertos mientras dura la
+        # posición; solo una orden propia sin ejecutar obliga a esperar.
+        unfilled_symbols = {
+            order["symbol"]
+            for order in open_orders
+            if order.get("client_order_id", "").startswith("pb-")
+            and order.get("status") != "filled"
+        }
         for order in open_orders:
             if order.get("client_order_id", "").startswith(PROTECTIVE_ORDER_PREFIX):
                 protective_orders.setdefault(order["symbol"], []).append(order)
@@ -1462,17 +1778,17 @@ class PaperTradingBot:
             if not self._armed.is_set():
                 return
             symbol = position["symbol"]
-            if symbol in open_symbols:
+            if symbol in unfilled_symbols and symbol in open_symbols:
                 continue
             side = str(position["side"]).lower()
-            if side != "long":
-                continue
 
             signal = self._active_signal(
                 symbol,
                 include_filled=symbol in CRYPTO_SCANNER_SYMBOLS,
             )
-            if signal is None and symbol == "SPY" and market_open:
+            if symbol in open_symbols and not (signal and signal["is_intraday"]):
+                continue
+            if signal is None and symbol == "SPY" and side == "long" and market_open:
                 signal = self._adopt_test_spy_position(position, broker_orders, now)
             if signal is None or signal["status"] == "exit_pending":
                 continue
@@ -1482,6 +1798,17 @@ class PaperTradingBot:
             if signal["status"] != "managed_position":
                 continue
 
+            if signal["is_intraday"]:
+                if market_open and side == signal["direction"]:
+                    self._manage_intraday_position(
+                        position=position,
+                        signal=signal,
+                        time_to_close=time_to_close,
+                        now=now,
+                    )
+                continue
+            if side != "long":
+                continue
             if signal["is_breakout"] and not market_open:
                 continue
             if symbol in CRYPTO_SCANNER_SYMBOLS or signal["is_breakout"]:
@@ -1728,6 +2055,7 @@ class PaperTradingBot:
         self._client.verify_paper_environment()
         clock = self._client.get_market_clock()
         now = datetime.now(timezone.utc)
+        time_to_close = parse_timestamp(clock["next_close"]) - now
         account = self._client.get_account_snapshot()
         self._validate_account(account)
         if (
@@ -1756,6 +2084,7 @@ class PaperTradingBot:
             broker_orders=broker_orders,
             market_open=clock["is_open"],
             now=now,
+            time_to_close=time_to_close,
         )
         position_symbols = {item["symbol"] for item in positions}
         pending_symbols = sorted(
@@ -1775,8 +2104,24 @@ class PaperTradingBot:
             )
             self._last_cycle = now
             return
+        mode = self._current_mode()
         if (
             clock["is_open"]
+            and mode == INTRADAY_MODE
+            and time_to_close > intraday_impulse.MINIMUM_TIME_TO_CLOSE
+        ):
+            if self._process_intraday_entries(
+                account=account,
+                positions=positions,
+                open_orders=open_orders,
+                risk_state=state,
+                now=now,
+            ):
+                self._last_cycle = now
+                return
+        if (
+            clock["is_open"]
+            and mode == TREND_MODE
             and self._settings.equity_breakout_enabled
         ):
             if self._process_equity_breakouts(
@@ -1900,6 +2245,9 @@ class PaperTradingBot:
                 for item in assets
                 if item["symbol"] in INITIAL_SYMBOLS
             )
+        )
+        self._shortable_symbols = frozenset(
+            item["symbol"] for item in assets if item.get("shortable")
         )
         crypto_assets = await asyncio.to_thread(self._client.get_crypto_assets)
         self._crypto_asset_specs = {
@@ -2062,6 +2410,7 @@ class PaperTradingBot:
         running = bool(self._task and not self._task.done() and self._armed.is_set())
         return {
             "trading_mode": "paper",
+            "mode": self._current_mode(),
             "armed": running,
             "status": "running" if running else "paused",
             "emergency_stop": emergency_stop,

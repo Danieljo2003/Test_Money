@@ -37,27 +37,37 @@ export const clockTime = (value: string) =>
 export const tone = (value: number) =>
   value > 0 ? "gain" : value < 0 ? "loss" : "";
 
-export type TradeWithResult = Trade & { result: number | null };
+export type TradeWithResult = Trade & { label: string; result: number | null };
 
-/** Resultado de cada venta contra el costo promedio de las compras visibles. */
+/** Resultado de cada cierre contra el precio promedio de apertura visible. */
 export function withResults(trades: Trade[]): TradeWithResult[] {
-  const held = new Map<string, { quantity: number; cost: number }>();
+  // Cantidad positiva: largo. Negativa: corto.
+  const held = new Map<string, { quantity: number; average: number }>();
   return [...trades]
     .sort((a, b) => a.filled_at.localeCompare(b.filled_at))
     .map((trade) => {
-      const lot = held.get(trade.symbol) ?? { quantity: 0, cost: 0 };
+      const lot = held.get(trade.symbol) ?? { quantity: 0, average: 0 };
+      const signed = trade.side === "buy" ? trade.quantity : -trade.quantity;
+      const isShort = lot.quantity < 0 || trade.opens_short;
       let result: number | null = null;
-      if (trade.side === "buy") {
-        lot.quantity += trade.quantity;
-        lot.cost += trade.quantity * trade.price;
-      } else if (lot.quantity >= trade.quantity - 1e-6 && lot.quantity > 0) {
-        const cost = (lot.cost / lot.quantity) * trade.quantity;
-        result = trade.quantity * trade.price - cost;
-        lot.quantity -= trade.quantity;
-        lot.cost -= cost;
+      if (trade.side === "buy" ? lot.quantity >= 0 : trade.opens_short) {
+        const quantity = lot.quantity + signed;
+        lot.average =
+          (lot.average * lot.quantity + trade.price * signed) / quantity;
+        lot.quantity = quantity;
+      } else if (Math.abs(lot.quantity) >= trade.quantity - 1e-6) {
+        result = (lot.average - trade.price) * signed;
+        lot.quantity += signed;
       }
       held.set(trade.symbol, lot);
-      return { ...trade, result };
+      const label = isShort
+        ? trade.opens_short
+          ? "Abre corto"
+          : "Cierra corto"
+        : trade.side === "buy"
+          ? "Compra"
+          : "Venta";
+      return { ...trade, label, result };
     })
     .reverse();
 }

@@ -5,6 +5,7 @@ import { useCallback, useEffect, useState, useSyncExternalStore } from "react";
 const apiBase =
   process.env.NEXT_PUBLIC_API_BASE_URL ?? "http://127.0.0.1:8000";
 
+export type Mode = "trend" | "long_short";
 export type Account = {
   status: string;
   cash: number;
@@ -14,6 +15,7 @@ export type Account = {
 export type Position = {
   symbol: string;
   quantity: number;
+  side: string;
   average_entry_price: number;
   market_value: number;
   unrealized_pl: number;
@@ -21,7 +23,7 @@ export type Position = {
 };
 export type ScanEntry = {
   symbol: string;
-  direction: "long" | "exit" | "none";
+  direction: "long" | "short" | "exit" | "none";
   reason: string;
   last_bar_at?: string;
   previous_close?: number | null;
@@ -29,6 +31,7 @@ export type ScanEntry = {
   entry_level?: number;
   exit_level?: number;
   uptrend?: boolean;
+  day_average?: number;
 };
 export type Scan = {
   generated_at: string;
@@ -42,6 +45,7 @@ export type Trade = {
   quantity: number;
   price: number;
   filled_at: string;
+  opens_short: boolean;
 };
 export type ActivityEvent = {
   id: string;
@@ -52,6 +56,7 @@ export type ActivityEvent = {
   at: string;
 };
 export type BotStatus = {
+  mode: Mode;
   armed: boolean;
   emergency_stop: boolean;
   aggression_level: number;

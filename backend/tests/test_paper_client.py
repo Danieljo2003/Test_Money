@@ -790,3 +790,21 @@ def test_equity_stop_order_is_a_gtc_sell(mocker):
         client.submit_equity_stop_order(
             symbol="TSLA", quantity=1, stop_price=1, client_order_id="x"
         )
+
+
+def test_bracket_exits_are_released_only_when_both_legs_finished(mocker):
+    client = AlpacaPaperClient.__new__(AlpacaPaperClient)
+    client._client = mocker.Mock()
+    mocker.patch.object(client, "verify_paper_environment")
+    legs = [
+        SimpleNamespace(id="target", status="new"),
+        SimpleNamespace(id="stop", status="held"),
+    ]
+    client._client.get_order_by_id.return_value = SimpleNamespace(legs=legs)
+
+    assert client.cancel_bracket_exits("parent") is False
+    assert client._client.cancel_order_by_id.call_count == 2
+
+    legs[0].status = legs[1].status = "canceled"
+    assert client.cancel_bracket_exits("parent") is True
+    assert client._client.cancel_order_by_id.call_count == 2

@@ -1,8 +1,11 @@
+import logging
+import re
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from math import isfinite
 from typing import Any
 
+from alpaca.common.exceptions import APIError
 from alpaca.data.enums import Adjustment, CryptoFeed, DataFeed
 from alpaca.data.historical import CryptoHistoricalDataClient, NewsClient
 from alpaca.data.historical import StockHistoricalDataClient
@@ -22,6 +25,7 @@ from alpaca.trading.enums import (
 )
 from alpaca.trading.requests import (
     GetAssetsRequest,
+    GetOrderByIdRequest,
     GetOrdersRequest,
     GetPortfolioHistoryRequest,
     MarketOrderRequest,
@@ -32,6 +36,9 @@ from alpaca.trading.requests import (
 )
 
 from app.core.config import PAPER_API_BASE_URL, PAPER_API_URLS, Settings
+
+
+logger = logging.getLogger(__name__)
 
 
 class AlpacaConnectionError(RuntimeError):
@@ -72,6 +79,9 @@ class PaperAccountSnapshot:
 
 INITIAL_SYMBOLS = frozenset(
     {"SPY", "QQQ", "NVDA", "AMD", "MSFT", "AAPL", "AMZN", "META", "GOOGL"}
+)
+FINISHED_ORDER_STATUSES = frozenset(
+    {"filled", "canceled", "expired", "rejected", "replaced", "done_for_day"}
 )
 CRYPTO_SCANNER_SYMBOLS = ("BTC/USD", "ETH/USD", "SOL/USD")
 DEFAULT_CRYPTO_PRICE_INCREMENT = 0.01
@@ -281,6 +291,12 @@ class AlpacaPaperClient:
                 "quantity": float(order.filled_qty),
                 "price": float(order.filled_avg_price),
                 "filled_at": order.filled_at.isoformat(),
+                # El bot marca así sus ventas en corto; ver _client_order_id.
+                "opens_short": bool(
+                    re.fullmatch(
+                        r"pb-.+-\d{12}-s-[0-9a-f]{12}", str(order.client_order_id)
+                    )
+                ),
             }
             for order in orders
             if order.filled_at and order.filled_avg_price and order.filled_qty
@@ -526,6 +542,40 @@ class AlpacaPaperClient:
                 f"No fue posible cancelar la orden Paper: {type(exc).__name__}"
             ) from exc
 
+    def cancel_bracket_exits(self, order_id: str) -> bool:
+        """Cancela el stop y el objetivo de una bracket ya ejecutada.
+
+        Devuelve True cuando ninguna de las dos sigue activa, que es cuando
+        Alpaca libera las acciones para cerrar la posición.
+        """
+        self.verify_paper_environment()
+        try:
+            order = self._client.get_order_by_id(
+                order_id, GetOrderByIdRequest(nested=True)
+            )
+        except Exception as exc:
+            raise AlpacaConnectionError(
+                f"No fue posible consultar la orden Paper: {type(exc).__name__}"
+            ) from exc
+        active = [
+            leg
+            for leg in order.legs or []
+            if str(getattr(leg.status, "value", leg.status))
+            not in FINISHED_ORDER_STATUSES
+        ]
+        for leg in active:
+            # Alpaca cancela las dos juntas: la segunda puede no existir ya, y
+            # la próxima consulta confirma el estado.
+            try:
+                self._client.cancel_order_by_id(str(leg.id))
+            except APIError as exc:
+                logger.info("Cancelación pendiente de confirmar: %s", exc.status_code)
+            except Exception as exc:
+                raise AlpacaConnectionError(
+                    f"No fue posible cancelar la orden Paper: {type(exc).__name__}"
+                ) from exc
+        return not active
+
     def get_positions(self) -> list[dict[str, Any]]:
         self.verify_paper_environment()
         try:
@@ -668,6 +718,7 @@ class AlpacaPaperClient:
                 "name": asset.name,
                 "exchange": str(asset.exchange),
                 "tradable": bool(asset.tradable),
+                "shortable": bool(asset.shortable and asset.easy_to_borrow),
             }
             for asset in assets
             if asset.symbol in INITIAL_SYMBOLS and asset.tradable

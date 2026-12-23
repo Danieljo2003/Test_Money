@@ -1,12 +1,24 @@
 "use client";
 
-import type { ScanEntry } from "@/lib/api";
+import type { Mode, ScanEntry } from "@/lib/api";
 import { money, percent, signedPercent, tone } from "@/lib/format";
 
-export function describe(entry: ScanEntry, held: boolean) {
+function describeImpulse(entry: ScanEntry, held: boolean) {
+  const { close = 0, entry_level: up = 0, exit_level: down = 0 } = entry;
+  if (held) return "Operación abierta";
+  if (entry.direction === "long") return "Señal: apuesta a que sube";
+  if (entry.direction === "short") return "Señal: apuesta a que baja";
+  if (close > up || close < down) return entry.reason;
+  return up - close < close - down
+    ? `Falta subir ${percent(up / close - 1)}`
+    : `Falta bajar ${percent(1 - down / close)}`;
+}
+
+export function describe(entry: ScanEntry, held: boolean, mode: Mode) {
   if (entry.close === undefined || !entry.entry_level || !entry.exit_level) {
     return entry.reason;
   }
+  if (mode === "long_short") return describeImpulse(entry, held);
   if (held) {
     return entry.direction === "exit"
       ? "Señal de venta"
@@ -19,7 +31,15 @@ export function describe(entry: ScanEntry, held: boolean) {
 }
 
 /** Posición del precio entre la línea de venta y la de compra. */
-function RangeTrack({ entry, showEnds }: { entry: ScanEntry; showEnds: boolean }) {
+function RangeTrack({
+  entry,
+  mode,
+  showEnds,
+}: {
+  entry: ScanEntry;
+  mode: Mode;
+  showEnds: boolean;
+}) {
   if (entry.close === undefined || !entry.entry_level || !entry.exit_level) return null;
   const range = entry.entry_level - entry.exit_level;
   const position = range > 0 ? (entry.close - entry.exit_level) / range : 0;
@@ -33,8 +53,12 @@ function RangeTrack({ entry, showEnds }: { entry: ScanEntry; showEnds: boolean }
       </span>
       {showEnds && (
         <span className="range-ends">
-          <span>Venta {money(entry.exit_level)}</span>
-          <span>Compra {money(entry.entry_level)}</span>
+          <span>
+            {mode === "trend" ? "Venta" : "Baja"} {money(entry.exit_level)}
+          </span>
+          <span>
+            {mode === "trend" ? "Compra" : "Sube"} {money(entry.entry_level)}
+          </span>
         </span>
       )}
     </span>
@@ -42,12 +66,14 @@ function RangeTrack({ entry, showEnds }: { entry: ScanEntry; showEnds: boolean }
 }
 
 export function Watchlist({
+  mode,
   entries,
   heldSymbols,
   selected,
   onSelect,
   error,
 }: {
+  mode: Mode;
   entries: ScanEntry[] | undefined;
   heldSymbols: Set<string>;
   selected: string;
@@ -59,7 +85,9 @@ export function Watchlist({
       <div className="panel-head">
         <div>
           <h2>Qué vigila el bot</h2>
-          <p className="muted">Compra al pasar el borde derecho, vende al pasar el izquierdo.</p>
+          <p className="muted">{mode === "trend"
+              ? "Compra al pasar el borde derecho, vende al pasar el izquierdo."
+              : "Apuesta a que sube al pasar el borde derecho y a que baja al pasar el izquierdo."}</p>
         </div>
       </div>
       {!entries && <p className="empty">{error || "Analizando las 9 acciones…"}</p>}
@@ -71,7 +99,7 @@ export function Watchlist({
               : null;
           const held = heldSymbols.has(entry.symbol);
           const signal =
-            (held && entry.direction === "exit") || (!held && entry.direction === "long");
+            (held && mode === "trend" && entry.direction === "exit") || (!held && (entry.direction === "long" || entry.direction === "short"));
           return (
             <li key={entry.symbol}>
               <button
@@ -88,9 +116,9 @@ export function Watchlist({
                     )}
                   </span>
                 </span>
-                <RangeTrack entry={entry} showEnds={entry.symbol === selected} />
+                <RangeTrack entry={entry} mode={mode} showEnds={entry.symbol === selected} />
                 <span className={signal ? "watch-note signal" : "watch-note"}>
-                  {describe(entry, held)}
+                  {describe(entry, held, mode)}
                 </span>
               </button>
             </li>

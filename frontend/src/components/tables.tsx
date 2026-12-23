@@ -1,7 +1,12 @@
 "use client";
 
 import { useState } from "react";
-import { usePolling, type ActivityEvent, type Position, type ScanEntry } from "@/lib/api";
+import {
+  usePolling,
+  type ActivityEvent,
+  type Mode,
+  type Position, type ScanEntry,
+} from "@/lib/api";
 import {
   moment,
   money,
@@ -12,11 +17,13 @@ import {
 } from "@/lib/format";
 
 export function Positions({
+  mode,
   positions,
   stops,
   scan,
   onSelect,
 }: {
+  mode: Mode;
   positions: Position[] | null;
   stops: Map<string, number | null>;
   scan: Map<string, ScanEntry>;
@@ -40,7 +47,7 @@ export function Positions({
                 <th className="right">Valor</th>
                 <th className="right">Ganancia</th>
                 <th className="right">Entrada</th>
-                <th className="right">Vende bajo</th>
+                {mode === "trend" && <th className="right">Vende bajo</th>}
                 <th className="right">Stop</th>
               </tr>
             </thead>
@@ -62,15 +69,20 @@ export function Positions({
                       ) : (
                         <strong>{position.symbol}</strong>
                       )}
-                      <small>{position.quantity} unidades</small>
+                      <small>
+                        {position.side === "short" ? "A la baja" : "Al alza"} ·{" "}
+                        {Math.abs(position.quantity)} unidades
+                      </small>
                     </td>
-                    <td className="right">{money(position.market_value)}</td>
+                    <td className="right">{money(Math.abs(position.market_value))}</td>
                     <td className={`right ${tone(position.unrealized_pl)}`}>
                       {signedMoney(position.unrealized_pl)}
                       <small>{signedPercent(position.unrealized_pl_percent / 100)}</small>
                     </td>
                     <td className="right">{money(position.average_entry_price)}</td>
-                    <td className="right">{exitLevel ? money(exitLevel) : "—"}</td>
+                    {mode === "trend" && (
+                      <td className="right">{exitLevel ? money(exitLevel) : "—"}</td>
+                    )}
                     <td className="right">{stop ? money(stop) : "—"}</td>
                   </tr>
                 );
@@ -107,6 +119,8 @@ const ORDER_STATUS: Record<string, string> = {
 const EXIT_REASONS: Record<string, string> = {
   stop_loss: "Tocó el stop.",
   take_profit: "Llegó al objetivo.",
+  session_end: "Cerró antes del fin de la sesión.",
+  day_average_crossed: "Cruzó el promedio del día.",
   strategy_exit: "Rompió el mínimo de 10 sesiones.",
 };
 
@@ -181,7 +195,7 @@ export function History({ trades }: { trades: TradeWithResult[] | undefined }) {
                     <td>{moment(trade.filled_at)}</td>
                     <td>
                       <span className={`tag ${trade.side}`}>
-                        {trade.side === "buy" ? "Compra" : "Venta"}
+                        {trade.label}
                       </span>{" "}
                       <strong>{trade.symbol}</strong>
                     </td>

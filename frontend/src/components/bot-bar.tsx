@@ -1,7 +1,7 @@
 "use client";
 
 import { useRef, useState } from "react";
-import { post, useNow, type BotStatus, type Scan } from "@/lib/api";
+import { post, useNow, type BotStatus, type Mode, type Scan } from "@/lib/api";
 import { clockTime, moment, percent } from "@/lib/format";
 
 type Question = {
@@ -11,6 +11,11 @@ type Question = {
   danger?: boolean;
   action: () => Promise<void>;
 };
+
+const MODES: { value: Mode; label: string }[] = [
+  { value: "trend", label: "Tendencia" },
+  { value: "long_short", label: "Sube o baja" },
+];
 
 const RISK_LEVELS = ["0.05%", "0.10%", "0.15%", "0.20%", "0.25%", "1.00%"];
 
@@ -64,7 +69,7 @@ export function BotBar({
   function askToStart() {
     ask({
       title: "Iniciar el bot en Paper",
-      body: `Enviará órdenes con dinero simulado: hasta ${percent(status?.max_asset_exposure ?? 0.2)} de la cuenta por acción y ${status?.max_open_positions ?? 5} posiciones a la vez. Antes de seguir, confirma que nadie más tenga el bot corriendo con esta misma cuenta.`,
+      body: `Modo ${status?.mode === "long_short" ? "Sube o baja" : "Tendencia"}. Enviará órdenes con dinero simulado: hasta ${percent(status?.max_asset_exposure ?? 0.2)} de la cuenta por acción y ${status?.max_open_positions ?? 5} posiciones a la vez. Antes de seguir, confirma que nadie más tenga el bot corriendo con esta misma cuenta.`,
       confirm: "Iniciar Paper",
       action: async () => {
         if ("Notification" in window && Notification.permission === "default") {
@@ -111,6 +116,23 @@ export function BotBar({
           <dd className="muted">{status?.armed ? "Revisa en cada vela" : "En pausa no compra ni vende"}</dd>
         </div>
       </dl>
+      <div className="mode">
+        <span id="mode-label">Modo</span>
+        <div className="segmented" role="group" aria-labelledby="mode-label">
+          {MODES.map((item) => (
+            <button
+              key={item.value}
+              type="button"
+              aria-pressed={status?.mode === item.value}
+              disabled={busy || !status || status.armed}
+              onClick={() => void run("/api/bot/mode", { mode: item.value })}
+            >
+              {item.label}
+            </button>
+          ))}
+        </div>
+        <span>{status?.armed ? "Pausa el bot para cambiarlo" : "Se aplica al iniciar"}</span>
+      </div>
       <div className="bot-actions">
         {usesRiskLevel && (
           <label className="risk-level">

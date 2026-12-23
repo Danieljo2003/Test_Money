@@ -15,8 +15,8 @@ import {
   type UTCTimestamp,
 } from "lightweight-charts";
 import { useEffect, useRef } from "react";
-import { usePolling, type Bar, type Trade } from "@/lib/api";
-import { money } from "@/lib/format";
+import { usePolling, type Bar, type Mode } from "@/lib/api";
+import { money, type TradeWithResult } from "@/lib/format";
 
 const CANDLE_SECONDS = 300;
 const VISIBLE_CANDLES = 156;
@@ -50,19 +50,23 @@ export const chartOptions = {
 } as const;
 
 export function MarketChart({
+  mode,
   symbol,
   averageEntry,
   entryLevel,
   exitLevel,
+  dayAverage,
   stop,
   trades,
 }: {
+  mode: Mode;
   symbol: string;
   averageEntry?: number;
   entryLevel?: number;
   exitLevel?: number;
+  dayAverage?: number;
   stop?: number | null;
-  trades: Trade[];
+  trades: TradeWithResult[];
 }) {
   const containerRef = useRef<HTMLDivElement>(null);
   const chartRef = useRef<IChartApi | null>(null);
@@ -126,7 +130,7 @@ export function MarketChart({
             position: isBuy ? ("belowBar" as const) : ("aboveBar" as const),
             shape: isBuy ? ("arrowUp" as const) : ("arrowDown" as const),
             color: isBuy ? "#338ced" : "#e76624",
-            text: `${isBuy ? "Compra" : "Venta"} ${money(trade.price)}`,
+            text: `${trade.label} ${money(trade.price)}`,
           };
         })
         .sort((a, b) => a.time - b.time),
@@ -145,11 +149,23 @@ export function MarketChart({
     const series = seriesRef.current;
     if (!series) return;
     for (const line of linesRef.current) series.removePriceLine(line);
+    const isTrend = mode === "trend";
     const levels = [
       averageEntry
         ? { title: "Tu entrada", price: averageEntry, color: "#94a0b0" }
-        : { title: "Compra sobre", price: entryLevel, color: "#338ced" },
-      { title: "Vende bajo", price: exitLevel, color: "#e76624" },
+        : {
+            title: isTrend ? "Compra sobre" : "Sube sobre",
+            price: entryLevel,
+            color: "#338ced",
+          },
+      isTrend
+        ? { title: "Vende bajo", price: exitLevel, color: "#e76624" }
+        : {
+            title: "Baja bajo",
+            price: averageEntry ? undefined : exitLevel,
+            color: "#e76624",
+          },
+      { title: "Promedio del día", price: dayAverage, color: "#d28e05" },
       { title: "Stop", price: stop, color: "#eb6263" },
     ];
     linesRef.current = levels.flatMap(({ title, price, color }) =>
@@ -184,7 +200,7 @@ export function MarketChart({
         };
       },
     });
-  }, [averageEntry, entryLevel, exitLevel, stop]);
+  }, [mode, averageEntry, entryLevel, exitLevel, dayAverage, stop]);
 
   return (
     <div className="chart-frame market">

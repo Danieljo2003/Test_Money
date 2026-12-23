@@ -4,6 +4,7 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { BotBar } from "@/components/bot-bar";
 import { EquityChart } from "@/components/equity-chart";
 import { MarketChart } from "@/components/market-chart";
+import { Rules } from "@/components/rules";
 import { History, Positions } from "@/components/tables";
 import { describe, Watchlist } from "@/components/watchlist";
 import {
@@ -22,9 +23,10 @@ import {
   signedPercent,
   tone,
   withResults,
+  type TradeWithResult,
 } from "@/lib/format";
 
-const NO_TRADES: Trade[] = [];
+const NO_TRADES: TradeWithResult[] = [];
 
 function useOrderNotifications(order: BotStatus["last_order"] | undefined) {
   const lastSeen = useRef<string | null>(null);
@@ -47,7 +49,8 @@ export default function Home() {
   const account = usePolling<Account>("/api/account", 15_000);
   const positions = usePolling<{ positions: Position[] }>("/api/positions", 15_000);
   const bot = usePolling<BotStatus>("/api/bot/status", 5_000);
-  const scan = usePolling<Scan>("/api/scan/5min", 60_000);
+  const mode = bot.data?.mode ?? "trend";
+  const scan = usePolling<Scan>(`/api/scan/5min?mode=${mode}`, 60_000);
   const trades = usePolling<{ trades: Trade[] }>("/api/trades?days=90", 60_000);
   useOrderNotifications(bot.data?.last_order);
 
@@ -119,7 +122,7 @@ export default function Home() {
           <dd className={openResult === undefined ? "" : tone(openResult)}>
             {openResult === undefined ? "—" : signedMoney(openResult)}
           </dd>
-          <dd className="muted">Posiciones sin vender</dd>
+          <dd className="muted">Posiciones sin cerrar</dd>
         </div>
         <div>
           <dt>Invertido</dt>
@@ -146,19 +149,22 @@ export default function Home() {
               <h2 className="symbol">
                 {symbol} <span>{entry?.close === undefined ? "" : money(entry.close)}</span>
               </h2>
-              <p className="muted">{entry ? describe(entry, heldSymbols.has(symbol)) : "Velas de 5 minutos"}</p>
+              <p className="muted">{entry ? describe(entry, heldSymbols.has(symbol), mode) : "Velas de 5 minutos"}</p>
             </div>
           </div>
           <MarketChart
+            mode={mode}
             symbol={symbol}
             averageEntry={position?.average_entry_price}
             entryLevel={entry?.entry_level}
             exitLevel={entry?.exit_level}
+            dayAverage={entry?.day_average}
             stop={position ? stops.get(symbol) : undefined}
-            trades={trades.data?.trades ?? NO_TRADES}
+            trades={results ?? NO_TRADES}
           />
         </section>
         <Watchlist
+          mode={mode}
           entries={scan.data?.symbols}
           heldSymbols={heldSymbols}
           selected={symbol}
@@ -170,6 +176,7 @@ export default function Home() {
       <div className="grid">
         <EquityChart />
         <Positions
+          mode={mode}
           positions={held ?? null}
           stops={stops}
           scan={scanBySymbol}
@@ -179,53 +186,7 @@ export default function Home() {
 
       <div className="grid">
         <History trades={results} />
-        <section className="panel rules">
-          <div className="panel-head">
-            <h2>Cómo opera</h2>
-          </div>
-          <ul>
-            <li>
-              <strong>Compra</strong> cuando una vela de 5 minutos cierra sobre el máximo de 20
-              sesiones y el precio está sobre su promedio de 50 días.
-            </li>
-            <li>
-              <strong>Vende</strong> cuando una vela cierra bajo el mínimo de 10 sesiones o toca el
-              stop, que queda guardado en Alpaca.
-            </li>
-            <li>
-              <strong>Deja de comprar</strong> si pierde 3% en el día, 6% en la semana o 25% desde
-              su punto más alto.
-            </li>
-          </ul>
-          <h3>Simulación de 2024 a 2026</h3>
-          <div className="table-scroll">
-            <table>
-              <thead>
-                <tr>
-                  <th />
-                  <th className="right">Al año</th>
-                  <th className="right">Peor caída</th>
-                </tr>
-              </thead>
-              <tbody>
-                <tr>
-                  <td>Esta estrategia</td>
-                  <td className="right">14.4%</td>
-                  <td className="right">22.3%</td>
-                </tr>
-                <tr>
-                  <td>Comprar SPY y esperar</td>
-                  <td className="right">16.9%</td>
-                  <td className="right">18.7%</td>
-                </tr>
-              </tbody>
-            </table>
-          </div>
-          <p className="muted">
-            Cerca de 37 compras al año, con costos incluidos. Son datos pasados y no aseguran
-            ganancias.
-          </p>
-        </section>
+        <Rules mode={mode} />
       </div>
     </main>
   );

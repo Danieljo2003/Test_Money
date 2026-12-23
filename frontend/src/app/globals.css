@@ -80,6 +80,7 @@ button.link { min-height: 0; padding: 0; border: 0; background: none; text-decor
 .bot-facts dt { color: var(--muted); font-size: 12px; }
 .bot-facts dd { font-weight: 600; }
 .bot-facts dd.muted { min-height: 18px; font-size: 12px; font-weight: 400; }
+.mode { display: grid; gap: 4px; color: var(--muted); font-size: 12px; }
 .bot-actions { display: flex; flex-wrap: wrap; align-items: end; gap: 10px; }
 .risk-level { display: grid; gap: 4px; color: var(--muted); font-size: 12px; }
 

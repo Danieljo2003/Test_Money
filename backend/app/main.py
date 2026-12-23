@@ -28,7 +28,11 @@ from app.brokers.alpaca.client import (
     AlpacaConnectionError,
     AlpacaPaperClient,
 )
-from app.brokers.alpaca.paper_trading import PaperBotError, PaperTradingBot
+from app.brokers.alpaca.paper_trading import (
+    INTRADAY_MODE,
+    PaperBotError,
+    PaperTradingBot,
+)
 from app.core.config import Settings
 from app.database.repository import save_backtest, save_news_articles
 from app.news.sentiment import analyze_news_article, deduplicate_articles
@@ -47,6 +51,7 @@ from app.strategies.equity_breakout import (
     generate_equity_breakout_signal,
     regular_session_bars,
 )
+from app.strategies.intraday_impulse import generate_intraday_impulse_signal
 from app.strategies.trend_momentum import generate_trend_momentum_signal
 
 app = FastAPI(
@@ -74,6 +79,9 @@ class ResetEmergencyStopRequest(BaseModel):
 
 class AggressionLevelRequest(BaseModel):
     aggression_level: int = Field(ge=1, le=6)
+
+class ModeRequest(BaseModel):
+    mode: Literal["trend", "long_short"]
 
 def get_paper_bot() -> PaperTradingBot:
     global _paper_bot
@@ -140,6 +148,13 @@ async def set_bot_aggression(request: AggressionLevelRequest) -> dict:
     except (AlpacaConnectionError, PaperBotError, ValueError, SQLAlchemyError) as exc:
         raise bot_http_error(exc) from exc
 
+@app.post("/api/bot/mode")
+async def set_bot_mode(request: ModeRequest) -> dict:
+    try:
+        return await get_paper_bot().set_mode(request.mode)
+    except (AlpacaConnectionError, PaperBotError, ValueError, SQLAlchemyError) as exc:
+        raise bot_http_error(exc) from exc
+
 @app.get("/api/account")
 def get_account() -> dict:
     try:
@@ -182,7 +197,9 @@ def get_trades(days: int = Query(default=30, ge=1, le=90)) -> dict:
     except (AlpacaConnectionError, ValueError) as exc:
         raise HTTPException(status_code=503, detail=str(exc)) from exc
 
-def _scan_symbol(client: AlpacaPaperClient, symbol: str, now: datetime) -> dict:
+def _scan_symbol(
+    client: AlpacaPaperClient, symbol: str, now: datetime, mode: str
+) -> dict:
     try:
         intraday = client.get_historical_bars(symbol, TIMEFRAME, INTRADAY_HISTORY_DAYS)
         daily = client.get_historical_bars(symbol, "1Day", DAILY_HISTORY_DAYS)
@@ -206,12 +223,18 @@ def _scan_symbol(client: AlpacaPaperClient, symbol: str, now: datetime) -> dict:
             ),
             None,
         ),
-        **generate_equity_breakout_signal(bars, daily["bars"]),
+        **(
+            generate_intraday_impulse_signal
+            if mode == INTRADAY_MODE
+            else generate_equity_breakout_signal
+        )(bars, daily["bars"]),
     }
 
 @app.get("/api/scan/5min")
-def scan_five_minute_market() -> dict:
-    """Qué ve la estrategia en cada acción; no envía órdenes."""
+def scan_five_minute_market(
+    mode: Literal["trend", "long_short"] = Query(default="trend"),
+) -> dict:
+    """Qué ve el modo elegido en cada acción; no envía órdenes."""
     global _scan_cache
     try:
         client = AlpacaPaperClient(Settings())
@@ -219,17 +242,19 @@ def scan_five_minute_market() -> dict:
             now = datetime.now(timezone.utc)
             if (
                 _scan_cache is None
+                or _scan_cache["mode"] != mode
                 or (now - _scan_cache["at"]).total_seconds() > SCAN_CACHE_SECONDS
             ):
                 with ThreadPoolExecutor(max_workers=3) as pool:
                     symbols = list(
                         pool.map(
-                            lambda symbol: _scan_symbol(client, symbol, now),
+                            lambda symbol: _scan_symbol(client, symbol, now, mode),
                             sorted(INITIAL_SYMBOLS),
                         )
                     )
                 _scan_cache = {
                     "at": now,
+                    "mode": mode,
                     "payload": {
                         "generated_at": now.isoformat(),
                         "market": client.get_market_clock(),
