@@ -15,8 +15,8 @@ import {
   type UTCTimestamp,
 } from "lightweight-charts";
 import { useEffect, useRef } from "react";
-import { usePolling, type Bar, type Mode } from "@/lib/api";
-import { money, type TradeWithResult } from "@/lib/format";
+import { usePolling, type Bar, type Mode, type Trade } from "@/lib/api";
+import { money, tradeLabel } from "@/lib/format";
 
 const CANDLE_SECONDS = 300;
 const VISIBLE_CANDLES = 156;
@@ -66,7 +66,7 @@ export function MarketChart({
   exitLevel?: number;
   dayAverage?: number;
   stop?: number | null;
-  trades: TradeWithResult[];
+  trades: Trade[];
 }) {
   const containerRef = useRef<HTMLDivElement>(null);
   const chartRef = useRef<IChartApi | null>(null);
@@ -130,7 +130,7 @@ export function MarketChart({
             position: isBuy ? ("belowBar" as const) : ("aboveBar" as const),
             shape: isBuy ? ("arrowUp" as const) : ("arrowDown" as const),
             color: isBuy ? "#338ced" : "#e76624",
-            text: `${trade.label} ${money(trade.price)}`,
+            text: `${tradeLabel(trade)} ${money(trade.price)}`,
           };
         })
         .sort((a, b) => a.time - b.time),

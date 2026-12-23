@@ -22,11 +22,9 @@ import {
   signedMoney,
   signedPercent,
   tone,
-  withResults,
-  type TradeWithResult,
 } from "@/lib/format";
 
-const NO_TRADES: TradeWithResult[] = [];
+const NO_TRADES: Trade[] = [];
 
 function useOrderNotifications(order: BotStatus["last_order"] | undefined) {
   const lastSeen = useRef<string | null>(null);
@@ -69,10 +67,6 @@ export default function Home() {
         bot.data?.managed_positions.map((item) => [item.symbol, item.stop_loss]),
       ),
     [bot.data],
-  );
-  const results = useMemo(
-    () => (trades.data ? withResults(trades.data.trades) : undefined),
-    [trades.data],
   );
 
   const symbol =
@@ -160,7 +154,7 @@ export default function Home() {
             exitLevel={entry?.exit_level}
             dayAverage={entry?.day_average}
             stop={position ? stops.get(symbol) : undefined}
-            trades={results ?? NO_TRADES}
+            trades={trades.data?.trades ?? NO_TRADES}
           />
         </section>
         <Watchlist
@@ -181,7 +175,7 @@ export default function Home() {
           stops={stops}
           scan={scanBySymbol}
           armed={bot.data?.armed ?? false}
-          marketOpen={scan.data?.market.is_open ?? false}
+          marketOpen={scan.data?.market.is_open ?? true}
           onSelect={setChosenSymbol}
           onChange={() => {
             positions.refresh();
@@ -193,7 +187,7 @@ export default function Home() {
       </div>
 
       <div className="grid">
-        <History trades={results} />
+        <History trades={trades.data?.trades} />
         <Rules mode={mode} />
       </div>
     </main>

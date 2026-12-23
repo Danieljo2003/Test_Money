@@ -45,7 +45,9 @@ export type Trade = {
   quantity: number;
   price: number;
   filled_at: string;
-  opens_short: boolean;
+  opens: boolean;
+  direction: "long" | "short";
+  result: number | null;
 };
 export type ActivityEvent = {
   id: string;

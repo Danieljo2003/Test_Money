@@ -12,6 +12,7 @@ from fastapi.security import APIKeyHeader
 from pydantic import EmailStr, model_validator
 
 from app.services.notification_service import notification_service
+from app.services.trade_messages import interpret_fills
 
 from app.backtesting.engine import (
     BacktestConfig,
@@ -198,7 +199,18 @@ def get_account_history(period: str = Query(default="1M")) -> dict:
 @app.get("/api/trades")
 def get_trades(days: int = Query(default=30, ge=1, le=90)) -> dict:
     try:
-        return {"trades": AlpacaPaperClient(Settings()).get_filled_orders(days)}
+        fills = interpret_fills(AlpacaPaperClient(Settings()).get_filled_orders(days))
+        return {
+            "trades": [
+                {
+                    **fill.order,
+                    "opens": fill.opens,
+                    "direction": fill.direction,
+                    "result": fill.result,
+                }
+                for fill in reversed(fills)
+            ]
+        }
     except (AlpacaConnectionError, ValueError) as exc:
         raise HTTPException(status_code=503, detail=str(exc)) from exc
 

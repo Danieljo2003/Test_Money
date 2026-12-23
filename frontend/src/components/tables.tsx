@@ -9,6 +9,7 @@ import {
   type Mode,
   type Position,
   type ScanEntry,
+  type Trade,
 } from "@/lib/api";
 import {
   moment,
@@ -16,7 +17,7 @@ import {
   signedMoney,
   signedPercent,
   tone,
-  type TradeWithResult,
+  tradeLabel,
 } from "@/lib/format";
 
 export function Positions({
@@ -206,7 +207,7 @@ const EXIT_REASONS: Record<string, string> = {
   strategy_exit: "Rompió el mínimo de 10 sesiones.",
 };
 
-export function History({ trades }: { trades: TradeWithResult[] | undefined }) {
+export function History({ trades }: { trades: Trade[] | undefined }) {
   const [view, setView] = useState<"activity" | "trades">("activity");
   const { data, error } = usePolling<{ events: ActivityEvent[] }>(
     "/api/bot/activity?limit=40",
@@ -277,7 +278,7 @@ export function History({ trades }: { trades: TradeWithResult[] | undefined }) {
                     <td>{moment(trade.filled_at)}</td>
                     <td>
                       <span className={`tag ${trade.side}`}>
-                        {trade.label}
+                        {tradeLabel(trade)}
                       </span>{" "}
                       <strong>{trade.symbol}</strong>
                     </td>

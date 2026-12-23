@@ -1,5 +1,4 @@
 import logging
-import re
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from math import isfinite
@@ -293,12 +292,6 @@ class AlpacaPaperClient:
                 "filled_at": order.filled_at.isoformat(),
                 "client_order_id": str(order.client_order_id),
                 "order_type": str(getattr(order.type, "value", order.type)),
-                # El bot marca así sus ventas en corto; ver _client_order_id.
-                "opens_short": bool(
-                    re.fullmatch(
-                        r"pb-.+-\d{12}-s-[0-9a-f]{12}", str(order.client_order_id)
-                    )
-                ),
             }
             for order in orders
             if order.filled_at and order.filled_avg_price and order.filled_qty
