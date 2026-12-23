@@ -400,6 +400,7 @@ def test_crypto_position_is_closed_locally_when_stop_is_hit(tmp_path, mocker):
     )
     with Session(bot._engine) as session:
         signal = TradingSignal(
+            trading_account_id=bot._trading_account_id,
             symbol="BTC/USD",
             direction="long",
             status="managed_position",
@@ -443,6 +444,7 @@ def test_crypto_position_is_closed_locally_when_stop_is_hit(tmp_path, mocker):
 def add_signal(bot, status="managed_position", symbol="BTC/USD"):
     with Session(bot._engine) as session:
         signal = TradingSignal(
+            trading_account_id=bot._trading_account_id,
             symbol=symbol,
             direction="long",
             status=status,
@@ -458,6 +460,7 @@ def add_signal(bot, status="managed_position", symbol="BTC/USD"):
 def add_order(bot, signal_id, order_type, status, age=timedelta(0)):
     with Session(bot._engine) as session:
         order = Order(
+            trading_account_id=bot._trading_account_id,
             signal_id=signal_id,
             client_order_id=f"{order_type}-{status}-{signal_id}",
             symbol="BTC/USD",
@@ -826,7 +829,10 @@ def test_sixth_breakout_waits_for_a_free_slot(breakout_bot):
             signal = session.get(TradingSignal, signal_id)
             signal.rationale = "Ruptura de 5 minutos: prueba"
             session.commit()
-    positions = [{"symbol": symbol} for symbol in ("AMD", "MSFT", "META", "AMZN", "GOOGL")]
+    positions = [
+        {"symbol": symbol, "market_value": 0.0}
+        for symbol in ("AMD", "MSFT", "META", "AMZN", "GOOGL")
+    ]
 
     bought = bot._process_equity_breakouts(
         account=bot._client.get_account_snapshot(),
@@ -1055,3 +1061,59 @@ def test_candle_positions_ignore_the_day_average(intraday_bot, mocker):
 
     assert bot._client.submitted_orders == []
     assert bot._client.canceled_brackets == []
+
+
+def test_bot_state_and_orders_are_isolated_by_trading_account(tmp_path):
+    first = create_test_bot(tmp_path)
+    second = PaperTradingBot(
+        first._settings,
+        FakePaperClient(),
+        trading_account_id=2,
+    )
+    bar_timestamp = datetime.now(timezone.utc)
+    first_order_id = first._client_order_id("SPY", "long", bar_timestamp)
+    second_order_id = second._client_order_id("SPY", "long", bar_timestamp)
+
+    async def configure_bots():
+        await first.set_mode("candles")
+        await first.set_aggression_level(2)
+        await first.emergency_stop()
+        await second.set_mode("long_short")
+
+    asyncio.run(configure_bots())
+    assert first._register_order(
+        client_order_id=first_order_id,
+        symbol="SPY",
+        side="long",
+        quantity=1,
+        entry=100,
+        stop=95,
+        target=110,
+        bar_timestamp=bar_timestamp,
+        rationale="first account",
+    )
+    assert second._register_order(
+        client_order_id=second_order_id,
+        symbol="SPY",
+        side="long",
+        quantity=1,
+        entry=100,
+        stop=95,
+        target=110,
+        bar_timestamp=bar_timestamp,
+        rationale="second account",
+    )
+
+    first_status = first.status()
+    second_status = second.status()
+    assert first_status["mode"] == "candles"
+    assert first_status["aggression_level"] == 2
+    assert first_status["emergency_stop"] is True
+    assert first_status["last_order"]["client_order_id"] == first_order_id
+    assert second_status["mode"] == "long_short"
+    assert second_status["aggression_level"] == 5
+    assert second_status["emergency_stop"] is False
+    assert second_status["last_order"]["client_order_id"] == second_order_id
+
+    first.close()
+    second.close()

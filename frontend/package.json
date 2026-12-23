@@ -9,6 +9,7 @@
     "lint": "eslint"
   },
   "dependencies": {
+    "@neon/auth": "^0.9.0",
     "lightweight-charts": "^5.0.0",
     "next": "16.5.3",
     "react": "19.3.1",

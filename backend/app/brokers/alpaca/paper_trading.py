@@ -27,7 +27,6 @@ from app.database.models import (
     BotControl,
     Order,
     RiskEvent,
-    Strategy,
     TradingSignal,
 )
 from app.database.session import create_database_engine
@@ -123,7 +122,6 @@ INTRADAY_STRATEGIES = {
         ),
     ),
 }
-MODE_STRATEGY_PREFIX = "bot_mode_"
 # Con el efectivo casi agotado no vale la pena abrir una posición diminuta.
 MINIMUM_POSITION_FRACTION = 0.2
 EXIT_ORDER_TYPES = ("market_exit", "crypto_market_exit")
@@ -167,18 +165,21 @@ class PaperTradingBot:
         client: AlpacaPaperClient,
         *,
         risk_manager: RiskManager | None = None,
+        trading_account_id: int = 1,
     ) -> None:
         if not settings.database_url.strip():
             raise PaperBotError("DATABASE_URL es requerido para habilitar el bot.")
         client.verify_paper_environment()
         self._client = client
         self._settings = settings
+        self._trading_account_id = trading_account_id
         self._engine = create_database_engine(settings.database_url)
         self._custom_risk_manager = risk_manager
         self._risk_manager = risk_manager or RiskManager()
         self._armed = threading.Event()
         self._wake = asyncio.Event()
         self._task: asyncio.Task[None] | None = None
+        self._lifecycle_lock = asyncio.Lock()
         self._last_cycle: datetime | None = None
         self._last_error: str | None = None
         self._consecutive_failures = 0
@@ -205,21 +206,29 @@ class PaperTradingBot:
 
         threading.Thread(target=send, daemon=True).start()
 
+    def _control(
+        self,
+        session: Session,
+        *,
+        create: bool = False,
+    ) -> BotControl | None:
+        control = session.scalar(
+            select(BotControl).where(
+                BotControl.trading_account_id == self._trading_account_id
+            )
+        )
+        if control is None and create:
+            control = BotControl(trading_account_id=self._trading_account_id)
+            session.add(control)
+        return control
+
     def _control_state(self, equity: float, today: date) -> RiskState:
         week_start = today - timedelta(days=today.weekday())
         with Session(self._engine) as session:
-            control = session.get(BotControl, 1)
+            control = self._control(session, create=True)
             if control is None:
-                control = BotControl(
-                    id=1,
-                    emergency_stop=False,
-                    aggression_level=5,
-                    week_start_date=week_start,
-                    week_start_equity=Decimal(str(equity)),
-                    high_watermark=Decimal(str(equity)),
-                )
-                session.add(control)
-            elif control.week_start_date != week_start:
+                raise PaperBotError("No se pudo crear el control de la cuenta.")
+            if control.week_start_date != week_start:
                 control.week_start_date = week_start
                 control.week_start_equity = Decimal(str(equity))
             if control.high_watermark is None or equity > float(control.high_watermark):
@@ -244,20 +253,19 @@ class PaperTradingBot:
 
     def _persist_aggression_level(self, aggression_level: int) -> None:
         with Session(self._engine) as session:
-            control = session.get(BotControl, 1)
-            if control is None:
-                session.add(
-                    BotControl(
-                        id=1,
-                        emergency_stop=False,
-                        aggression_level=aggression_level,
-                    )
-                )
-            else:
-                control.aggression_level = aggression_level
+            control = self._control(session, create=True)
+            assert control is not None
+            control.aggression_level = aggression_level
             session.commit()
 
     async def set_aggression_level(self, aggression_level: int) -> dict[str, Any]:
+        async with self._lifecycle_lock:
+            return await self._set_aggression_level(aggression_level)
+
+    async def _set_aggression_level(
+        self,
+        aggression_level: int,
+    ) -> dict[str, Any]:
         if self._armed.is_set():
             raise PaperBotError("Pausa el bot antes de cambiar el nivel de riesgo.")
         if aggression_level not in RISK_PER_TRADE_BY_LEVEL:
@@ -270,37 +278,22 @@ class PaperTradingBot:
 
     def _current_mode(self) -> str:
         with Session(self._engine) as session:
-            name = session.scalar(
-                select(Strategy.name)
-                .where(
-                    Strategy.name.startswith(MODE_STRATEGY_PREFIX, autoescape=True),
-                    Strategy.is_active,
-                )
-                .limit(1)
-            )
-        mode = (name or "").removeprefix(MODE_STRATEGY_PREFIX)
+            control = self._control(session)
+            mode = control.mode if control else TREND_MODE
         return mode if mode in TRADING_MODES else TREND_MODE
 
     def _persist_mode(self, mode: str) -> None:
         with Session(self._engine) as session:
-            stored = {
-                item.name: item
-                for item in session.scalars(
-                    select(Strategy).where(
-                        Strategy.name.startswith(MODE_STRATEGY_PREFIX, autoescape=True)
-                    )
-                )
-            }
-            for key, description in TRADING_MODES.items():
-                name = f"{MODE_STRATEGY_PREFIX}{key}"
-                item = stored.get(name)
-                if item is None:
-                    item = Strategy(name=name, description=description, parameters={})
-                    session.add(item)
-                item.is_active = key == mode
+            control = self._control(session, create=True)
+            assert control is not None
+            control.mode = mode
             session.commit()
 
     async def set_mode(self, mode: str) -> dict[str, Any]:
+        async with self._lifecycle_lock:
+            return await self._set_mode(mode)
+
+    async def _set_mode(self, mode: str) -> dict[str, Any]:
         if self._armed.is_set():
             raise PaperBotError("Pausa el bot antes de cambiar de modo.")
         if mode not in TRADING_MODES:
@@ -311,12 +304,9 @@ class PaperTradingBot:
 
     def _set_emergency_stop(self, active: bool) -> None:
         with Session(self._engine) as session:
-            control = session.get(BotControl, 1)
-            if control is None:
-                control = BotControl(id=1, emergency_stop=active)
-                session.add(control)
-            else:
-                control.emergency_stop = active
+            control = self._control(session, create=True)
+            assert control is not None
+            control.emergency_stop = active
             session.commit()
 
     @staticmethod
@@ -343,6 +333,7 @@ class PaperTradingBot:
         with Session(self._engine) as session:
             session.add(
                 RiskEvent(
+                    trading_account_id=self._trading_account_id,
                     symbol=symbol,
                     event_type="paper_bot_decision",
                     severity="warning" if decision == "blocked" else "info",
@@ -364,6 +355,7 @@ class PaperTradingBot:
         return int(
             session.scalar(
                 select(func.count(Order.id)).where(
+                    Order.trading_account_id == self._trading_account_id,
                     Order.submitted_at >= day_start,
                     Order.order_type.in_(order_types),
                     Order.status.not_in(NOT_EXECUTED_STATUSES),
@@ -388,10 +380,14 @@ class PaperTradingBot:
     ) -> bool:
         with Session(self._engine) as session:
             if session.scalar(
-                select(Order.id).where(Order.client_order_id == client_order_id)
+                select(Order.id).where(
+                    Order.trading_account_id == self._trading_account_id,
+                    Order.client_order_id == client_order_id,
+                )
             ):
                 return False
             signal = TradingSignal(
+                trading_account_id=self._trading_account_id,
                 symbol=symbol,
                 direction=side,
                 status="approved",
@@ -405,6 +401,7 @@ class PaperTradingBot:
             session.flush()
             session.add(
                 Order(
+                    trading_account_id=self._trading_account_id,
                     signal_id=signal.id,
                     client_order_id=client_order_id,
                     symbol=symbol,
@@ -419,6 +416,7 @@ class PaperTradingBot:
             )
             session.add(
                 RiskEvent(
+                    trading_account_id=self._trading_account_id,
                     symbol=symbol,
                     event_type="paper_bot_decision",
                     severity="info",
@@ -453,14 +451,23 @@ class PaperTradingBot:
     ) -> bool:
         with Session(self._engine) as session:
             if session.scalar(
-                select(Order.id).where(Order.client_order_id == client_order_id)
+                select(Order.id).where(
+                    Order.trading_account_id == self._trading_account_id,
+                    Order.client_order_id == client_order_id,
+                )
             ):
                 return False
-            signal = session.get(TradingSignal, signal_id)
+            signal = session.scalar(
+                select(TradingSignal).where(
+                    TradingSignal.id == signal_id,
+                    TradingSignal.trading_account_id == self._trading_account_id,
+                )
+            )
             if signal is None or signal.status != "managed_position":
                 return False
             session.add(
                 Order(
+                    trading_account_id=self._trading_account_id,
                     signal_id=signal_id,
                     client_order_id=client_order_id,
                     symbol=symbol,
@@ -474,6 +481,7 @@ class PaperTradingBot:
             signal.status = "exit_pending"
             session.add(
                 RiskEvent(
+                    trading_account_id=self._trading_account_id,
                     symbol=symbol,
                     event_type="paper_bot_exit",
                     severity="info",
@@ -495,7 +503,10 @@ class PaperTradingBot:
     ) -> None:
         with Session(self._engine) as session:
             order = session.scalar(
-                select(Order).where(Order.client_order_id == client_order_id)
+                select(Order).where(
+                    Order.trading_account_id == self._trading_account_id,
+                    Order.client_order_id == client_order_id,
+                )
             )
             if order is None:
                 raise PaperBotError(
@@ -504,7 +515,12 @@ class PaperTradingBot:
             order.status = status
             order.broker_order_id = broker_order_id
             if signal_status:
-                signal = session.get(TradingSignal, order.signal_id)
+                signal = session.scalar(
+                    select(TradingSignal).where(
+                        TradingSignal.id == order.signal_id,
+                        TradingSignal.trading_account_id == self._trading_account_id,
+                    )
+                )
                 if signal:
                     signal.status = signal_status
             session.commit()
@@ -526,6 +542,7 @@ class PaperTradingBot:
             local_orders = session.scalars(
                 select(Order)
                 .where(
+                    Order.trading_account_id == self._trading_account_id,
                     or_(
                         Order.submitted_at >= now - timedelta(days=7),
                         Order.status.not_in(("filled", *NOT_EXECUTED_STATUSES)),
@@ -535,7 +552,12 @@ class PaperTradingBot:
             ).all()
             for local_order in local_orders:
                 broker_order = orders_by_client_id.get(local_order.client_order_id)
-                signal = session.get(TradingSignal, local_order.signal_id)
+                signal = session.scalar(
+                    select(TradingSignal).where(
+                        TradingSignal.id == local_order.signal_id,
+                        TradingSignal.trading_account_id == self._trading_account_id,
+                    )
+                )
                 if broker_order is None:
                     self._release_unconfirmed_exit(local_order, signal, now)
                     continue
@@ -598,6 +620,7 @@ class PaperTradingBot:
         with Session(self._engine) as session:
             signals = session.scalars(
                 select(TradingSignal).where(
+                    TradingSignal.trading_account_id == self._trading_account_id,
                     TradingSignal.status.in_(("managed_position", "exit_pending"))
                 )
             ).all()
@@ -606,25 +629,32 @@ class PaperTradingBot:
                     signal.status = "closed"
             session.commit()
 
-    @staticmethod
-    def _client_order_id(symbol: str, side: str, bar_timestamp: datetime) -> str:
-        key = f"{symbol}|{side}|{bar_timestamp.isoformat()}".encode()
+    def _client_order_id(
+        self,
+        symbol: str,
+        side: str,
+        bar_timestamp: datetime,
+    ) -> str:
+        key = f"{self._trading_account_id}|{symbol}|{side}|{bar_timestamp.isoformat()}".encode()
         digest = hashlib.sha256(key).hexdigest()[:12]
         stamp = bar_timestamp.strftime("%Y%m%d%H%M")
         normalized_symbol = symbol.lower().replace("/", "-")
-        return f"pb-{normalized_symbol}-{stamp}-{side[0]}-{digest}"
+        return f"pb-{self._trading_account_id}-{normalized_symbol}-{stamp}-{side[0]}-{digest}"
 
-    @staticmethod
     def _exit_order_id(
+        self,
         symbol: str,
         reason: str,
         timestamp: datetime,
     ) -> str:
-        key = f"{symbol}|exit|{reason}|{timestamp.isoformat()}".encode()
+        key = (
+            f"{self._trading_account_id}|{symbol}|exit|{reason}|"
+            f"{timestamp.isoformat()}"
+        ).encode()
         digest = hashlib.sha256(key).hexdigest()[:12]
         stamp = timestamp.strftime("%Y%m%d%H%M")
         normalized_symbol = symbol.lower().replace("/", "-")
-        return f"pb-{normalized_symbol}-{stamp}-x-{digest}"
+        return f"pb-{self._trading_account_id}-{normalized_symbol}-{stamp}-x-{digest}"
 
     def _news_block_reason(self, symbol: str) -> str | None:
         articles = deduplicate_articles(self._client.get_news(symbol, days=1))
@@ -969,7 +999,10 @@ class PaperTradingBot:
             for position in positions:
                 rationale = session.scalar(
                     select(TradingSignal.rationale)
-                    .where(TradingSignal.symbol == position["symbol"])
+                    .where(
+                        TradingSignal.trading_account_id == self._trading_account_id,
+                        TradingSignal.symbol == position["symbol"],
+                    )
                     .order_by(TradingSignal.id.desc())
                     .limit(1)
                 )
@@ -1319,6 +1352,7 @@ class PaperTradingBot:
         with Session(self._engine) as session:
             broker_order_id = session.scalar(
                 select(Order.broker_order_id).where(
+                    Order.trading_account_id == self._trading_account_id,
                     Order.signal_id == signal["id"],
                     Order.order_type == INTRADAY_ORDER_TYPE,
                 )
@@ -1377,6 +1411,7 @@ class PaperTradingBot:
             signal = session.scalar(
                 select(TradingSignal)
                 .where(
+                    TradingSignal.trading_account_id == self._trading_account_id,
                     TradingSignal.symbol == symbol,
                     or_(active, filled),
                 )
@@ -1414,7 +1449,12 @@ class PaperTradingBot:
 
     def _set_signal_status(self, signal_id: int, status: str) -> None:
         with Session(self._engine) as session:
-            signal = session.get(TradingSignal, signal_id)
+            signal = session.scalar(
+                select(TradingSignal).where(
+                    TradingSignal.id == signal_id,
+                    TradingSignal.trading_account_id == self._trading_account_id,
+                )
+            )
             if signal is None:
                 raise PaperBotError("No se encontró la señal de la posición gestionada.")
             signal.status = status
@@ -1439,6 +1479,7 @@ class PaperTradingBot:
             already_adopted = session.scalar(
                 select(TradingSignal.id)
                 .where(
+                    TradingSignal.trading_account_id == self._trading_account_id,
                     TradingSignal.symbol == "SPY",
                     TradingSignal.rationale.like(
                         "Compra de prueba Paper adoptada:%"
@@ -1507,6 +1548,7 @@ class PaperTradingBot:
         )
         with Session(self._engine) as session:
             signal = TradingSignal(
+                trading_account_id=self._trading_account_id,
                 symbol="SPY",
                 direction="long",
                 status="managed_position",
@@ -1530,6 +1572,7 @@ class PaperTradingBot:
             }
             session.add(
                 RiskEvent(
+                    trading_account_id=self._trading_account_id,
                     symbol="SPY",
                     event_type="paper_bot_position_adopted",
                     severity="info",
@@ -1678,6 +1721,7 @@ class PaperTradingBot:
         with Session(self._engine) as session:
             session.add(
                 Order(
+                    trading_account_id=self._trading_account_id,
                     signal_id=signal["id"],
                     client_order_id=client_order_id,
                     broker_order_id=result["id"],
@@ -2272,6 +2316,10 @@ class PaperTradingBot:
                     pass
 
     async def start(self) -> dict[str, Any]:
+        async with self._lifecycle_lock:
+            return await self._start()
+
+    async def _start(self) -> dict[str, Any]:
         if self._task and not self._task.done():
             return self.status()
         account = await asyncio.to_thread(self._client.get_account_snapshot)
@@ -2323,6 +2371,10 @@ class PaperTradingBot:
         return self.status()
 
     async def pause(self) -> dict[str, Any]:
+        async with self._lifecycle_lock:
+            return await self._pause()
+
+    async def _pause(self) -> dict[str, Any]:
         self._armed.clear()
         self._wake.set()
         if self._task and not self._task.done():
@@ -2331,6 +2383,10 @@ class PaperTradingBot:
         return self.status()
 
     async def emergency_stop(self) -> dict[str, Any]:
+        async with self._lifecycle_lock:
+            return await self._emergency_stop()
+
+    async def _emergency_stop(self) -> dict[str, Any]:
         self._armed.clear()
         self._wake.set()
         await asyncio.to_thread(self._set_emergency_stop, True)
@@ -2342,6 +2398,10 @@ class PaperTradingBot:
         return self.status()
 
     async def reset_emergency_stop(self) -> dict[str, Any]:
+        async with self._lifecycle_lock:
+            return await self._reset_emergency_stop()
+
+    async def _reset_emergency_stop(self) -> dict[str, Any]:
         if self._armed.is_set():
             raise PaperBotError("Primero pausa el bot antes de restablecer el kill switch.")
         await asyncio.to_thread(self._set_emergency_stop, False)
@@ -2362,6 +2422,9 @@ class PaperTradingBot:
                 for event in session.scalars(
                     select(RiskEvent)
                     .where(RiskEvent.decision.in_(("blocked", "exit_submitted")))
+                    .where(
+                        RiskEvent.trading_account_id == self._trading_account_id
+                    )
                     .order_by(RiskEvent.id.desc())
                     .limit(limit)
                 )
@@ -2381,7 +2444,10 @@ class PaperTradingBot:
                 }
                 for order in session.scalars(
                     select(Order)
-                    .where(Order.submitted_at.is_not(None))
+                    .where(
+                        Order.trading_account_id == self._trading_account_id,
+                        Order.submitted_at.is_not(None),
+                    )
                     .order_by(Order.submitted_at.desc(), Order.id.desc())
                     .limit(limit)
                 )
@@ -2402,13 +2468,14 @@ class PaperTradingBot:
         last_order: dict[str, Any] | None = None
         managed_positions: dict[str, dict[str, Any]] = {}
         with Session(self._engine) as session:
-            control = session.get(BotControl, 1)
+            control = self._control(session)
             if control:
                 emergency_stop = control.emergency_stop
                 aggression_level = control.aggression_level
             order = session.scalar(
                 select(Order)
                 .where(Order.submitted_at.is_not(None))
+                .where(Order.trading_account_id == self._trading_account_id)
                 .order_by(Order.submitted_at.desc(), Order.id.desc())
                 .limit(1)
             )
@@ -2428,7 +2495,10 @@ class PaperTradingBot:
                 }
             signals = session.scalars(
                 select(TradingSignal)
-                .where(TradingSignal.status == "managed_position")
+                .where(
+                    TradingSignal.trading_account_id == self._trading_account_id,
+                    TradingSignal.status == "managed_position",
+                )
                 .order_by(TradingSignal.id.desc())
             )
             for signal in signals:

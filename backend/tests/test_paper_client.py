@@ -451,7 +451,7 @@ def test_recent_order_query_requests_all_statuses(mocker):
     assert orders[0]["client_order_id"] == "pb-spy-test"
 
 
-def test_market_data_api_returns_feed_and_bars(mocker):
+def test_market_data_api_returns_feed_and_bars(mocker, authenticated_api_headers):
     mock_client = mocker.patch("app.main.AlpacaPaperClient")
     mock_client.return_value.get_historical_bars.return_value = {
         "symbol": "SPY",
@@ -467,6 +467,7 @@ def test_market_data_api_returns_feed_and_bars(mocker):
         async with httpx.AsyncClient(
             transport=transport,
             base_url="http://test",
+            headers=authenticated_api_headers,
         ) as client:
             return await client.get("/api/market-data/SPY/bars?days=7")
 
@@ -482,7 +483,7 @@ def test_market_data_api_returns_feed_and_bars(mocker):
     )
 
 
-def test_positions_api_returns_paper_positions(mocker):
+def test_positions_api_returns_paper_positions(mocker, authenticated_api_headers):
     mock_client = mocker.patch("app.main.AlpacaPaperClient")
     mock_client.return_value.get_positions.return_value = [
         {"symbol": "SPY", "quantity": 2}
@@ -493,6 +494,7 @@ def test_positions_api_returns_paper_positions(mocker):
         async with httpx.AsyncClient(
             transport=transport,
             base_url="http://test",
+            headers=authenticated_api_headers,
         ) as client:
             return await client.get("/api/positions")
 
@@ -505,7 +507,10 @@ def test_positions_api_returns_paper_positions(mocker):
     }
 
 
-def test_crypto_scanner_api_returns_read_only_signals(mocker):
+def test_crypto_scanner_api_returns_read_only_signals(
+    mocker,
+    authenticated_api_headers,
+):
     mock_client = mocker.patch("app.main.AlpacaPaperClient")
     mock_client.return_value.get_crypto_assets.return_value = [
         {"symbol": symbol, "tradable": True}
@@ -545,6 +550,7 @@ def test_crypto_scanner_api_returns_read_only_signals(mocker):
         async with httpx.AsyncClient(
             transport=transport,
             base_url="http://test",
+            headers=authenticated_api_headers,
         ) as client:
             return await client.get("/api/crypto/scan")
 
@@ -560,7 +566,10 @@ def test_crypto_scanner_api_returns_read_only_signals(mocker):
     mock_client.return_value.submit_protected_market_order.assert_not_called()
 
 
-def test_crypto_backtest_api_is_read_only_and_uses_pair_precision(mocker):
+def test_crypto_backtest_api_is_read_only_and_uses_pair_precision(
+    mocker,
+    authenticated_api_headers,
+):
     mock_client = mocker.patch("app.main.AlpacaPaperClient")
     today = datetime.now(timezone.utc).replace(
         hour=0,
@@ -608,6 +617,7 @@ def test_crypto_backtest_api_is_read_only_and_uses_pair_precision(mocker):
         async with httpx.AsyncClient(
             transport=transport,
             base_url="http://test",
+            headers=authenticated_api_headers,
         ) as client:
             return await client.get(
                 "/api/crypto/backtest?symbol=BTC%2FUSD&days=730&risk_per_trade=0.01"

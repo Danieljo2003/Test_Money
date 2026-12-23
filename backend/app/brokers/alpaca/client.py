@@ -113,7 +113,7 @@ class AlpacaPaperClient:
     def __init__(self, settings: Settings) -> None:
         if not settings.has_credentials():
             raise AlpacaConnectionError(
-                "Faltan ALPACA_API_KEY y ALPACA_SECRET_KEY en backend/.env"
+                "Faltan las credenciales de Alpaca Paper para esta cuenta."
             )
         if settings.trading_mode != "paper":
             raise AlpacaConnectionError("TRADING_MODE no está configurado como paper")

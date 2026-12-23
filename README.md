@@ -18,12 +18,16 @@ python -m venv .venv
 python -m pip install --upgrade pip
 python -m pip install -r backend\requirements.txt
 Copy-Item backend\.env.example backend\.env
+Copy-Item frontend\.env.example frontend\.env.local
 ```
 
-Edita `backend\.env` y coloca únicamente credenciales de Alpaca Paper Trading.
+Desde la raíz del proyecto, activa Neon Auth en la rama configurada con `neon deploy` y copia su URL de Auth a `NEON_AUTH_BASE_URL` en `backend\.env` y `frontend\.env.local`; configura también `NEON_AUTH_JWKS_URL` en `backend\.env` si Neon no la proporciona automáticamente. Genera un secreto para `NEON_AUTH_COOKIE_SECRET` con `node -e "console.log(require('crypto').randomBytes(32).toString('base64'))"` y guárdalo en `frontend\.env.local`. Genera `ALPACA_CREDENTIALS_ENCRYPTION_KEY` con `python -c "from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())"` y guárdala solo en el entorno del backend; respáldala de forma segura porque se necesita para descifrar las credenciales guardadas.
+
+Configura `backend\.env` con `DATABASE_URL`, las URLs de Neon Auth, `ALPACA_CREDENTIALS_ENCRYPTION_KEY` y las variables de notificación necesarias. Las credenciales de Alpaca para el dashboard se agregan desde la interfaz, no se comparten en el `.env`. Mantén `backend\.env` fuera de Git.
 
 ```powershell
 cd backend
+..\.venv\Scripts\alembic.exe upgrade head
 python -m pytest -q
 python scripts\check_paper_connection.py
 python -m uvicorn app.main:app --reload --host 127.0.0.1 --port 8000
@@ -41,10 +45,12 @@ npm install
 npm run dev
 ```
 
-Abre `http://localhost:3000`. El dashboard muestra la cuenta Paper y su evolución, velas de 5 minutos con las compras, ventas y niveles, la distancia de cada acción a su compra o venta, posiciones, historial y controles del bot. `frontend\.env.example` define la URL local del backend si necesitas cambiarla.
+Abre `http://localhost:3000`, crea un usuario o inicia sesión y conecta una cuenta Alpaca Paper propia. Cada usuario tiene sus credenciales, controles, señales, órdenes y estado del bot aislados; todos usan el mismo código y la misma versión desplegada de la interfaz. Comparte el acceso solo con personas autorizadas: el registro permite crear usuarios. Mantén una sola instancia/worker del backend para que un mismo usuario no ejecute el bot desde varios procesos.
 
 Endpoints de solo lectura:
 
+- `GET /api/trading-account`: indica si el usuario conectó su cuenta Alpaca Paper.
+- `POST /api/trading-account`: valida y conecta las credenciales Paper del usuario; se cifran en el backend.
 - `GET /api/account`: saldo, equity y buying power de Paper.
 - `GET /api/assets`: activos iniciales habilitados en la cuenta.
 - `GET /api/positions`: posiciones abiertas.
@@ -72,7 +78,7 @@ Endpoints de solo lectura:
 Símbolos iniciales permitidos: `SPY`, `QQQ`, `NVDA`, `AMD`, `MSFT`, `AAPL`, `AMZN`, `META`, `GOOGL`.
 Temporalidades: `5Min`, `15Min`, `1Hour`, `4Hour` y `1Day`. Barras/análisis admiten 1 a 3650 días; noticias, 1 a 30 días.
 
-El bot tiene tres modos en velas de 5 minutos, que se eligen en el panel con el bot en pausa: **Tendencia** (por defecto), **Sube o baja** y **Velas**. El modo se guarda en la tabla `strategies`, así que lo comparten todos los equipos que usan la misma base de datos. Las posiciones abiertas terminan con las reglas con que se abrieron.
+El bot tiene tres modos en velas de 5 minutos, que se eligen en el panel con el bot en pausa: **Tendencia** (por defecto), **Sube o baja** y **Velas**. El modo, el nivel de riesgo y el paro de emergencia se guardan por cuenta Alpaca. Las posiciones abiertas terminan con las reglas con que se abrieron.
 
 Tendencia usa `equity_breakout_5min`, en velas de 5 minutos y solo en largo. Compra cuando una vela cierra sobre el máximo de las 1560 velas anteriores (20 sesiones) y el precio está sobre su promedio de 50 días. Vende cuando una vela cierra bajo el mínimo de las 780 anteriores (10 sesiones) o si toca un stop de 3 ATR diarios, que queda en Alpaca como orden GTC en el ciclo siguiente a la compra. Usa 20% de la cuenta en cada acción, hasta 5 a la vez; si hay más rupturas que cupos, elige las más fuertes. Puede mantener una posición varios días o semanas, así que el stop no protege de los saltos de precio entre un día y otro. No usa noticias ni el nivel de riesgo. Tiene límites propios: 3% diario, 6% semanal y 25% de caída máxima. Se apaga con `EQUITY_BREAKOUT_ENABLED=false`.
 
@@ -90,7 +96,7 @@ La señal original de 5 minutos (`trend_momentum`) está desactivada por defecto
 
 Como Alpaca no expone órdenes bracket/OCO para estos pares, el bot deja el stop cripto en Alpaca como orden stop-limit GTC en el ciclo siguiente a la compra, con el límite 2% por debajo del stop. Esa orden sigue activa si el backend se apaga, pero puede no ejecutarse en una caída brusca, así que el bot también vigila el stop cada cinco minutos. La salida por cambio de tendencia solo funciona con el backend encendido. La compra de prueba SPY de $1 también se adopta para gestión local con esos niveles ATR sobre velas de 5 minutos y señal bajista. La salida de esa compra de prueba no queda alojada en el broker: el backend debe permanecer encendido y conectado. Los stops no garantizan el precio de ejecución ni el límite de pérdida. Las comisiones cripto taker se estiman al 25 bps por lado para calcular tamaño, pero las comisiones reales pueden variar.
 
-Un corte breve de conexión se reintenta en el ciclo siguiente; tres seguidos, una orden sin confirmar o un error de otro tipo pausan el motor. Si Telegram está configurado, el bot avisa de compras, ventas y pausas por error. Los IDs idempotentes reducen duplicados y las decisiones/órdenes se registran en Neon. El paro de emergencia bloquea nuevas entradas; las órdenes bracket de acciones ya enviadas continúan vigentes en Alpaca. El paro no cancela órdenes ni cierra posiciones.
+Un corte breve de conexión se reintenta en el ciclo siguiente; tres seguidos, una orden sin confirmar o un error de otro tipo pausan el motor. Si Telegram está configurado, el bot avisa de compras, ventas y pausas por error; en esta versión, `TELEGRAM_BOT_TOKEN` y `TELEGRAM_CHAT_ID` son globales, así que las alertas de todas las cuentas conectadas llegan al mismo chat. Los IDs idempotentes reducen duplicados y las decisiones/órdenes se registran en Neon. El paro de emergencia bloquea nuevas entradas; las órdenes bracket de acciones ya enviadas continúan vigentes en Alpaca. El paro no cancela órdenes ni cierra posiciones.
 
 El bot permanece pausado tras iniciar el backend y solo opera después de pulsar **Iniciar Paper** en el dashboard y confirmar. Los niveles cambian únicamente el riesgo máximo por operación: 1=0.05%, 2=0.10%, 3=0.15%, 4=0.20%, 5=0.25% y 6=1.00%. El nivel 5 sigue siendo el valor inicial. El nivel 6 puede planificar hasta $1,000 de riesgo por operación sobre $100,000, equivalente al límite diario del 1%; el stop no garantiza ese límite ante gaps o deslizamiento. Los niveles no aumentan la frecuencia de señales ni fuerzan operaciones. Los topes de cripto y de la señal original se mantienen: capital autorizado $100,000, pérdida diaria 1%, semanal 2%, drawdown 5%, máximo 3 entradas diarias y 3 posiciones. La primera ejecución inicializa la referencia semanal desde el equity actual. El dashboard muestra la última orden; las notificaciones del navegador requieren permiso y que la página permanezca abierta. No es asesoría financiera ni se garantiza que gane dinero. Alpaca News y un clasificador léxico sencillo no cubren todas las noticias ni sustituyen la revisión humana; noticias negativas o eventos detectados bloquean nuevas entradas.
 
@@ -102,7 +108,7 @@ El modelo ML usa solamente indicadores técnicos, volumen y precios históricos;
 
 ## Persistencia y migraciones
 
-Las entidades SQLAlchemy y la migración Alembic inicial cubren cuentas, activos, barras, indicadores, noticias/análisis, estrategias, señales, predicciones, riesgo, órdenes, trades, posiciones, rendimiento, backtests, logs y notificaciones. Para usar PostgreSQL/Neon, añade `DATABASE_URL` a `backend\.env` (no la compartas ni la subas a Git), con una URL `postgresql+psycopg://...`. Luego ejecuta:
+Las entidades SQLAlchemy y las migraciones Alembic cubren cuentas, activos, barras, indicadores, noticias/análisis, estrategias, señales, predicciones, riesgo, órdenes, trades, posiciones, rendimiento, backtests, logs y notificaciones. La migración multiusuario vincula las cuentas y controles del bot con la identidad Neon Auth y limita señales/eventos por cuenta; los usuarios y sesiones de Neon Auth se administran en su esquema propio. Para usar PostgreSQL/Neon, añade `DATABASE_URL` a `backend\.env` (no la compartas ni la subas a Git), con una URL `postgresql+psycopg://...`. Luego ejecuta:
 La integración Neon de este repositorio usa `.env.local` generado por la CLI y `DATABASE_URL` leído por el backend. El archivo local está ignorado por Git.
 
 ```powershell
@@ -148,5 +154,5 @@ No uses una URL compartida en Vercel/Render hasta haber aplicado las migraciones
 - `TRADING_MODE=paper` y `APCA_API_BASE_URL=https://paper-api.alpaca.markets` son obligatorios.
 - El cliente usa `TradingClient(..., paper=True)`.
 - `backend/.env` está excluido por `.gitignore`.
-- El proyecto sigue en desarrollo: la ejecución está disponible únicamente en Paper; no hay autenticación del dashboard, integración Telegram ni despliegue. No lo expongas públicamente ni cambies a Live.
+- La autenticación del dashboard usa Neon Managed Auth; el backend valida el JWT en todas las rutas `/api/*` excepto las notificaciones, que conservan su API key. La ejecución está disponible únicamente en Paper; no cambies a Live.
 - Se ejecutan pruebas con `cd backend; ..\.venv\Scripts\python.exe -m pytest -q`; el frontend se valida con `cd frontend; npm run lint; npm run build`.
