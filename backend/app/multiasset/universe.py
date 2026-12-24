@@ -46,20 +46,28 @@ def _assets(kind, group, fee, slippage, step, *symbols):
 UNIVERSE: dict[str, Asset] = {
     asset.symbol: asset
     for asset in [
-        *_assets("divisa", "divisas", 0, 0.0002, 1, "EUR/USD", "GBP/USD", "USD/JPY"),
+        *_assets(
+            "divisa", "divisas", 0, 0.0002, 1, "EUR/USD", "GBP/USD", "USD/JPY",
+            "AUD/USD", "USD/CAD",
+        ),
         # Referencia: ningún bróker configurado permite operarlo.
         Asset("USD/COP", "divisa", "divisas", 0, 0.003, 1, tradable=False),
+        # Deslizamiento medido en el libro de Alpaca para órdenes de 5000 USD.
+        *_assets("cripto", "criptomonedas", 0.0025, 0.001, 0.000001, "BTC/USD", "ETH/USD"),
         *_assets(
-            "cripto", "criptomonedas", 0.0025, 0.001, 0.000001,
-            "BTC/USD", "ETH/USD", "SOL/USD",
+            "cripto", "criptomonedas", 0.0025, 0.004, 0.000001,
+            "SOL/USD", "LTC/USD", "LINK/USD", "DOGE/USD", "AVAX/USD", "BCH/USD",
         ),
         *_assets(
             "accion", "acciones_y_etf", 0, 0.0005, 0.001,
             "AAPL", "MSFT", "NVDA", "AMZN", "GOOGL",
             "AMD", "META", "JPM", "XOM", "JNJ", "WMT",
+            "TSLA", "AVGO", "LLY", "V", "UNH", "COST",
+            "KO", "HD", "CAT", "NFLX", "BAC", "PG",
         ),
         *_assets(
-            "etf", "acciones_y_etf", 0, 0.0003, 0.001, "SPY", "QQQ", "IWM", "TLT"
+            "etf", "acciones_y_etf", 0, 0.0003, 0.001, "SPY", "QQQ", "IWM", "TLT",
+            "GLD", "SLV", "XLE", "XLV", "EEM", "EFA",
         ),
         *_assets("materia_prima", "materias_primas", 0, 0.0004, 0.01, "XAU/USD"),
     ]

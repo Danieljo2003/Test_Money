@@ -83,7 +83,13 @@ class FakeAlpaca:
     def get_latest_trade(self, symbol):
         return {"price": 100.0, "timestamp": NOW.isoformat()}
 
-    get_crypto_latest_trade = get_latest_trade
+    get_crypto_latest_quote = get_latest_trade
+
+    def get_historical_bars(self, symbol, timeframe, days):
+        interval = {"1Hour": "1h", "1Day": "1day"}[timeframe]
+        return {"bars": self.source.time_series(symbol, interval)}
+
+    get_crypto_historical_bars = get_historical_bars
 
     def get_news(self, symbol, days):
         return []
@@ -105,7 +111,13 @@ class FakeAlpaca:
 
 def engine_for(tmp_path, drifts, alpaca=None, now=lambda: NOW):
     book = Portfolio(tmp_path / "book.json", 100_000)
-    return MultiAssetEngine(book, FakeTwelve(drifts, now), alpaca, now=now)
+    # Las compras de acciones exigen que el SPY esté sobre su promedio de 200 días.
+    twelve = FakeTwelve({"SPY": 0.0004, **drifts} if drifts else drifts, now)
+    if alpaca:
+        alpaca.source = twelve
+    engine = MultiAssetEngine(book, twelve, alpaca, now=now)
+    engine._data._pause = lambda seconds: None
+    return engine
 
 
 def decision(report, symbol):
@@ -140,7 +152,7 @@ def test_size_follows_formula_and_caps(tmp_path):
     # Riesgo: 1000 / 50 = 20 unidades de 100 USD.
     assert book.size(UNIVERSE["AAPL"], 100, 50)[0] == 20
     # Con stop cercano manda el máximo de 10% por activo.
-    assert book.size(UNIVERSE["AAPL"], 100, 99)[0] == 100
+    assert book.size(UNIVERSE["AAPL"], 100, 99)[0] == 70
 
 
 def test_usd_base_pair_measures_risk_in_dollars(tmp_path):
@@ -653,3 +665,114 @@ def test_nothing_is_traded_until_the_account_is_known(tmp_path):
     alpaca.account = "CUENTA1"
     engine.protect()
     assert engine.status()["last_error"] is None
+
+
+def test_several_strategies_are_evaluated_and_the_best_one_is_used(monkeypatch):
+    from app.multiasset import analysis
+
+    hourly = make_bars("1h", NOW, drift=0.004)
+    daily = make_bars("1day", NOW, drift=0.004)
+    patterns = [["martillo"]]
+    monkeypatch.setattr(analysis, "detect_patterns", lambda bars: (patterns[0], []))
+    high = max(bar["high"] for bar in daily[-55:])
+
+    calm = evaluate(UNIVERSE["AAPL"], 100, hourly, daily)
+    assert set(calm.signals) == {"tendencia", "velas"}
+    strong = evaluate(UNIVERSE["AAPL"], high * 1.03, hourly, daily)
+    assert set(strong.signals) == {"tendencia", "impulso", "ruptura", "velas"}
+    assert strong.strategy in strong.signals and strong.reward_risk >= 2
+    patterns[0] = []
+    assert evaluate(UNIVERSE["AAPL"], 100, hourly, daily).signals == ["tendencia"]
+
+    falling = make_bars("1day", NOW, drift=-0.004)
+    patterns[0] = ["martillo"]
+    result = evaluate(UNIVERSE["AAPL"], 100, hourly, falling)
+    assert result.signals == [] and not result.setup_valid
+
+
+@pytest.mark.parametrize(
+    ("drifts", "text"),
+    [({"SPY": -0.002}, "Mercado general débil"), ({}, "Sin datos de SPY")],
+)
+def test_weak_market_blocks_purchases(tmp_path, drifts, text):
+    engine = engine_for(tmp_path, {"AAPL": 0.004, "EUR/USD": 0.004, **drifts})
+    if not drifts:
+        del engine._twelve.drifts["SPY"]
+    report = engine.run_cycle()
+    assert text in decision(report, "AAPL")["motivo"]
+    assert set(engine.portfolio.positions) == {"EUR/USD"}
+
+
+@pytest.mark.parametrize(
+    ("days", "entry", "closed"), [(11, 101, True), (11, 99, False), (9, 101, False)]
+)
+def test_stale_losers_are_closed(tmp_path, days, entry, closed):
+    engine = engine_for(tmp_path, {"AAPL": 0.004})
+    engine.portfolio.open(
+        "AAPL", 10, entry, 80, 130, "impulso", NOW - timedelta(days=days)
+    )
+    engine.run_cycle()
+    trades = engine.portfolio.data["trades"]
+    assert bool(trades) is closed
+    if closed:
+        assert trades[0]["reason"] == "Sigue en pérdida tras 10 días."
+        row = engine.status()["portfolio"]["strategies"][0]
+        assert (row["strategy"], row["trades"], row["won"]) == ("impulso", 1, 0)
+        assert row["net_pnl"] == pytest.approx(trades[0]["net_pnl"])
+
+
+def test_results_by_strategy_accept_old_trades(tmp_path):
+    book = Portfolio(tmp_path / "book.json", 100_000)
+    book.data["trades"] = [
+        {"symbol": "AAPL", "net_pnl": 5.0},
+        {"symbol": "AAPL", "net_pnl": -2.0, "strategy": "velas"},
+        {"symbol": "AAPL", "net_pnl": 9.0, "strategy": "velas"},
+    ]
+    assert book.by_strategy() == [
+        {"strategy": "velas", "trades": 2, "won": 1, "net_pnl": 7.0},
+        {"strategy": None, "trades": 1, "won": 1, "net_pnl": 5.0},
+    ]
+
+
+def test_alpaca_assets_do_not_spend_twelve_data_credits(tmp_path):
+    alpaca = FakeAlpaca()
+    engine = engine_for(tmp_path, {"AAPL": 0.004, "EUR/USD": 0.001}, alpaca)
+    alpaca.source = FakeTwelve({"SPY": 0.0004, "AAPL": 0.004, "BTC/USD": 0.001})
+    asked = []
+    original = engine._twelve.time_series
+    engine._twelve.time_series = lambda symbol, *a: asked.append(symbol) or original(symbol, *a)
+
+    def broken(symbol, timeframe, days):
+        raise AlpacaConnectionError("corte de Alpaca")
+
+    alpaca.get_crypto_historical_bars = broken
+    report = engine.run_cycle(False)
+    assert asked and not any(UNIVERSE[symbol].on_alpaca for symbol in asked)
+    assert decision(report, "AAPL")["accion"] == "COMPRAR"
+    assert "corte de Alpaca" in decision(report, "BTC/USD")["motivo"]
+
+
+def test_crypto_positions_are_smaller(tmp_path):
+    book = Portfolio(tmp_path / "book.json", 100_000)
+    assert book.size(UNIVERSE["DOGE/USD"], 100, 99)[0] == pytest.approx(35)
+    assert book.size(UNIVERSE["AAPL"], 100, 99)[0] == 70
+
+
+def test_crypto_quote_uses_the_midpoint():
+    from app.brokers.alpaca.client import AlpacaPaperClient, normalize_symbol
+
+    client = AlpacaPaperClient.__new__(AlpacaPaperClient)
+    client.verify_paper_environment = lambda: None
+    quote = SimpleNamespace(bid_price=99.0, ask_price=101.0, timestamp=NOW)
+    client._crypto_data_client = SimpleNamespace(
+        get_crypto_latest_quote=lambda request, feed: {"DOGE/USD": quote}
+    )
+    assert client.get_crypto_latest_quote("DOGE/USD") == {
+        "price": 100.0, "timestamp": NOW.isoformat(),
+    }
+    quote.bid_price = 0
+    with pytest.raises(AlpacaConnectionError):
+        client.get_crypto_latest_quote("DOGE/USD")
+    with pytest.raises(ValueError):
+        client.get_crypto_latest_quote("PEPE/USD")
+    assert normalize_symbol("DOGEUSD") == "DOGE/USD"

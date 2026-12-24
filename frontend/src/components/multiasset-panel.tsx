@@ -18,10 +18,12 @@ type Decision = {
   regimen_1h: string | null;
   regimen_1d: string | null;
   estrategia: string | null;
+  senales: string[];
   componentes: Record<string, number | null> | null;
   beneficio_riesgo: number | null;
 };
 type MoneyRow = { invested: number; open_pnl: number; closed_pnl: number };
+type StrategyRow = { strategy: string | null; trades: number; won: number; net_pnl: number };
 type EquityPoint = { at: string; equity: number };
 type Status = {
   armed: boolean;
@@ -45,6 +47,7 @@ type Status = {
     equity: number;
     cash: number;
     money: MoneyRow & { groups: (MoneyRow & { group: string })[] };
+    strategies: StrategyRow[];
     daily_loss: number;
     drawdown: number;
     max_drawdown: number;
@@ -87,6 +90,10 @@ const labels: Record<string, string> = {
   lateral: "Lateral",
   volatilidad_extrema: "Volatilidad extrema",
   tendencia: "Tendencia",
+  reversion: "Rebote",
+  impulso: "Impulso",
+  ruptura: "Ruptura de máximos",
+  velas: "Patrón de velas",
   momento: "Momento",
   volumen: "Volumen",
   beneficio_riesgo: "Beneficio/riesgo",
@@ -202,6 +209,10 @@ function AssetDetail({ item }: { item: Decision }) {
         </div>
       )}
       <dl className="levels">
+        <div>
+          <dt>Estrategias con señal</dt>
+          <dd>{item.senales.map((name) => labels[name]).join(", ") || "Ninguna"}</dd>
+        </div>
         <div><dt>Entrada</dt><dd>{price(item.precio_entrada)}</dd></div>
         <div><dt>Stop loss</dt><dd>{price(item.stop_loss)}</dd></div>
         <div><dt>Objetivo</dt><dd>{price(item.objetivo)}</dd></div>
@@ -468,7 +479,7 @@ export function MultiAssetPanel() {
           {decisions.length === 0 ? (
             <div className="empty-state">
               {status.analyzing
-                ? "Descargando datos. El plan gratis permite 8 consultas por minuto, así que tarda unos 6 minutos."
+                ? "Descargando datos. El primer análisis de los 48 activos tarda unos minutos."
                 : "Pulsa «Analizar sin operar» para ver las decisiones."}
             </div>
           ) : (
@@ -565,6 +576,27 @@ export function MultiAssetPanel() {
           )}
           {portfolio.trades.length > 0 && (
             <>
+              <h3 style={{ marginTop: 24 }}>Resultado por estrategia</h3>
+              <div className="table-scroll">
+                <table>
+                  <thead>
+                    <tr>
+                      <th>Estrategia</th><th className="number">Operaciones</th>
+                      <th className="number">Ganadas</th><th className="number">Resultado neto</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {portfolio.strategies.map((row) => (
+                      <tr key={row.strategy ?? "anteriores"}>
+                        <td><strong>{row.strategy ? labels[row.strategy] : "Sin registrar"}</strong></td>
+                        <td className="number">{row.trades}</td>
+                        <td className="number">{row.won}</td>
+                        <td className={`number ${tone(row.net_pnl)}`}>{money.format(row.net_pnl)}</td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
               <h3 style={{ marginTop: 24 }}>Últimas operaciones cerradas</h3>
               <div className="table-scroll">
                 <table>

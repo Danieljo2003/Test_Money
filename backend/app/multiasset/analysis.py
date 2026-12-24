@@ -9,6 +9,7 @@ import pandas as pd
 
 from app.analysis.indicators import calculate_indicators
 from app.multiasset.universe import Asset
+from app.strategies.candle_patterns import detect_patterns
 
 WEIGHTS = {
     "tendencia": 30,
@@ -24,6 +25,8 @@ BUY_SCORE = 60
 MINIMUM_REWARD_RISK = 2.0
 STOP_ATR = 2.0
 TARGET_ATR = 5.0
+IMPULSE_ATR = 1.0
+BREAKOUT_DAYS = 55
 EXTREME_VOLATILITY_RATIO = 2.0
 
 BULLISH, BEARISH, SIDEWAYS, EXTREME = (
@@ -37,16 +40,34 @@ class Evaluation:
     price: float
     regime_1h: str
     regime_1d: str
-    strategy: str  # tendencia, reversion, ninguna
+    strategy: str  # la mejor de las que dan señal
+    signals: list[str]  # todas las que dan señal
     score: float
     components: dict[str, float | None]
     stop: float
     target: float
     reward_risk: float
     setup_valid: bool
+    above_ema_200: bool
     invalidated: bool
     reason: str
     returns: pd.Series = field(repr=False)
+
+
+@dataclass
+class Candidate:
+    """Lo que propone una estrategia para un activo."""
+
+    strategy: str
+    reason: str
+    target: float
+    reward_risk: float
+    components: dict[str, float | None]
+    score: float
+
+    @property
+    def tradable(self) -> bool:
+        return self.score >= BUY_SCORE and self.reward_risk >= MINIMUM_REWARD_RISK
 
 
 def _clip(value: float) -> float:
@@ -113,57 +134,84 @@ def evaluate(
         if day["volume_sma_20"] and day["volume"] else None
     )
 
-    target, strategy, setup = price + TARGET_ATR * atr, "ninguna", False
+    above_ema_200 = day["ema_200"] is not None and price > day["ema_200"]
     trend = (
         0.5 * (regime_1d == BULLISH)
         + 0.3 * (regime_1h == BULLISH)
-        + 0.2 * (day["ema_200"] is not None and price > day["ema_200"])
+        + 0.2 * above_ema_200
     )
     momentum = (
         0.4 * (day["macd_histogram"] > 0)
         + 0.3 * (hour["macd_histogram"] > 0)
         + 0.3 * (45 <= day["rsi_14"] <= 70)
     )
-    if EXTREME in (regime_1h, regime_1d):
-        reason = "Volatilidad extrema: no se abren posiciones."
-    elif regime_1d == BEARISH:
-        reason = "Tendencia diaria bajista; no se opera en corto."
-    elif regime_1d == BULLISH:
-        strategy = "tendencia"
-        setup = regime_1h != BEARISH and (
-            day["macd_histogram"] > 0 or hour["macd_histogram"] > 0
-        )
-        reason = (
-            "Tendencia diaria alcista con EMA 20 sobre EMA 50 y MACD a favor."
-            if setup else "Tendencia alcista sin confirmación de MACD o de 1 hora."
-        )
-    else:
-        strategy = "reversion"
-        target = day["resistance_20"]
-        near_support = _clip(1 - (price - day["support_20"]) / (2 * atr))
-        trend = 0.5 * _clip((25 - day["adx_14"]) / 10) + 0.5 * near_support
-        momentum = (
-            0.7 * _clip((50 - min(hour["rsi_14"], day["rsi_14"])) / 20)
-            + 0.3 * (hour["macd_histogram"] > 0)
-        )
-        setup = (
-            price >= day["support_20"]
-            and near_support > 0
-            and min(hour["rsi_14"], day["rsi_14"]) < 40
-        )
-        reason = (
-            "Mercado lateral cerca del soporte con RSI bajo."
-            if setup else "Mercado lateral, lejos del soporte o sin RSI bajo."
+    far_target = price + TARGET_ATR * atr
+
+    def candidate(strategy, reason, trend=trend, momentum=momentum, target=far_target):
+        ratio = net_reward_risk(asset, price, stop, target) if stop > 0 else 0.0
+        components = {
+            "tendencia": trend,
+            "momento": momentum,
+            "volumen": volume,
+            "beneficio_riesgo": _clip((ratio - 1) / 1.5),
+            "contexto": None if context is None else _clip(context),
+        }
+        return Candidate(
+            strategy, reason, target, ratio, components, weighted_score(components)
         )
 
-    ratio = net_reward_risk(asset, price, stop, target) if stop > 0 else 0.0
-    components = {
-        "tendencia": trend,
-        "momento": momentum,
-        "volumen": volume,
-        "beneficio_riesgo": _clip((ratio - 1) / 1.5),
-        "contexto": None if context is None else _clip(context),
-    }
+    # `best` queda como referencia cuando ninguna estrategia da señal.
+    signals: list[Candidate] = []
+    if EXTREME in (regime_1h, regime_1d):
+        best = candidate("ninguna", "Volatilidad extrema: no se abren posiciones.")
+    elif regime_1d == BEARISH:
+        best = candidate("ninguna", "Tendencia diaria bajista; no se opera en corto.")
+    else:
+        if regime_1d == BULLISH:
+            best = candidate(
+                "tendencia", "Tendencia alcista sin confirmación de MACD o de 1 hora."
+            )
+            if regime_1h != BEARISH and (
+                day["macd_histogram"] > 0 or hour["macd_histogram"] > 0
+            ):
+                signals.append(candidate(
+                    "tendencia",
+                    "Tendencia diaria alcista con EMA 20 sobre EMA 50 y MACD a favor.",
+                ))
+        else:
+            low_rsi = min(hour["rsi_14"], day["rsi_14"])
+            near_support = _clip(1 - (price - day["support_20"]) / (2 * atr))
+            rebound = {
+                "trend": 0.5 * _clip((25 - day["adx_14"]) / 10) + 0.5 * near_support,
+                "momentum": 0.7 * _clip((50 - low_rsi) / 20)
+                + 0.3 * (hour["macd_histogram"] > 0),
+                "target": day["resistance_20"],
+            }
+            best = candidate(
+                "reversion", "Mercado lateral, lejos del soporte o sin RSI bajo.", **rebound
+            )
+            if price >= day["support_20"] and near_support > 0 and low_rsi < 40:
+                signals.append(candidate(
+                    "reversion", "Mercado lateral cerca del soporte con RSI bajo.", **rebound
+                ))
+        if above_ema_200:
+            rise = (price - day["close"]) / atr
+            if rise > IMPULSE_ATR:
+                signals.append(candidate(
+                    "impulso", f"Sube {rise:.1f} ATR desde el último cierre diario."
+                ))
+            if price > max(bar["high"] for bar in bars_1d[-BREAKOUT_DAYS:]):
+                signals.append(candidate(
+                    "ruptura", f"Supera el máximo de {BREAKOUT_DAYS} días."
+                ))
+            patterns = detect_patterns(bars_1h)[0]
+            if patterns and regime_1h != BEARISH and day["macd_histogram"] > 0:
+                signals.append(candidate(
+                    "velas", f"Patrón de velas de 1 hora: {' y '.join(patterns)}."
+                ))
+    if signals:
+        best = max(signals, key=lambda s: (s.tradable, s.score))
+
     closes = pd.Series(
         [bar["close"] for bar in bars_1d],
         index=[bar["timestamp"][:10] for bar in bars_1d],
@@ -173,14 +221,16 @@ def evaluate(
         price=price,
         regime_1h=regime_1h,
         regime_1d=regime_1d,
-        strategy=strategy,
-        score=weighted_score(components),
-        components=components,
+        strategy=best.strategy,
+        signals=[signal.strategy for signal in signals],
+        score=best.score,
+        components=best.components,
         stop=stop,
-        target=target,
-        reward_risk=round(ratio, 2),
-        setup_valid=setup and stop > 0,
+        target=best.target,
+        reward_risk=round(best.reward_risk, 2),
+        setup_valid=bool(signals) and stop > 0,
+        above_ema_200=above_ema_200,
         invalidated=regime_1d == BEARISH,
-        reason=reason,
+        reason=best.reason,
         returns=closes[~closes.index.duplicated()].pct_change().dropna().tail(90),
     )

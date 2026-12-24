@@ -8,7 +8,8 @@ from alpaca.common.exceptions import APIError
 from alpaca.data.enums import Adjustment, CryptoFeed, DataFeed
 from alpaca.data.historical import CryptoHistoricalDataClient, NewsClient
 from alpaca.data.historical import StockHistoricalDataClient
-from alpaca.data.requests import CryptoBarsRequest, CryptoLatestTradeRequest
+from alpaca.data.requests import CryptoBarsRequest, CryptoLatestQuoteRequest
+from alpaca.data.requests import CryptoLatestTradeRequest
 from alpaca.data.requests import StockBarsRequest, StockLatestTradeRequest
 from alpaca.data.requests import NewsRequest
 from alpaca.data.timeframe import TimeFrame, TimeFrameUnit
@@ -80,14 +81,22 @@ INITIAL_SYMBOLS = frozenset(
     {"SPY", "QQQ", "NVDA", "AMD", "MSFT", "AAPL", "AMZN", "META", "GOOGL"}
 )
 # Los añadidos solo los opera el motor multiactivo; el bot anterior no cambia.
-STOCK_SYMBOLS = INITIAL_SYMBOLS | {"JPM", "XOM", "JNJ", "WMT", "IWM", "TLT"}
+STOCK_SYMBOLS = INITIAL_SYMBOLS | {
+    "JPM", "XOM", "JNJ", "WMT", "IWM", "TLT",
+    "TSLA", "AVGO", "LLY", "V", "UNH", "COST", "KO", "HD", "CAT", "NFLX", "BAC", "PG",
+    "GLD", "SLV", "XLE", "XLV", "EEM", "EFA",
+}
 FINISHED_ORDER_STATUSES = frozenset(
     {"filled", "canceled", "expired", "rejected", "replaced", "done_for_day"}
 )
 CRYPTO_SCANNER_SYMBOLS = ("BTC/USD", "ETH/USD", "SOL/USD")
+CRYPTO_SYMBOLS = (
+    *CRYPTO_SCANNER_SYMBOLS,
+    "LTC/USD", "LINK/USD", "DOGE/USD", "AVAX/USD", "BCH/USD",
+)
 DEFAULT_CRYPTO_PRICE_INCREMENT = 0.01
 _CRYPTO_SYMBOL_ALIASES = {
-    symbol.replace("/", ""): symbol for symbol in CRYPTO_SCANNER_SYMBOLS
+    symbol.replace("/", ""): symbol for symbol in CRYPTO_SYMBOLS
 }
 TIMEFRAMES = {
     "5Min": TimeFrame(5, TimeFrameUnit.Minute),
@@ -411,7 +420,7 @@ class AlpacaPaperClient:
         normalized_symbol = symbol.strip().upper()
         normalized_side = side.strip().lower()
         allowed_symbols = (
-            CRYPTO_SCANNER_SYMBOLS if crypto else STOCK_SYMBOLS
+            CRYPTO_SYMBOLS if crypto else STOCK_SYMBOLS
         )
         if normalized_symbol not in allowed_symbols:
             raise ValueError(f"Símbolo no permitido: {normalized_symbol or '(vacío)'}")
@@ -805,7 +814,7 @@ class AlpacaPaperClient:
     ) -> dict[str, Any]:
         self.verify_paper_environment()
         normalized_symbol = symbol.strip().upper()
-        if normalized_symbol not in CRYPTO_SCANNER_SYMBOLS:
+        if normalized_symbol not in CRYPTO_SYMBOLS:
             raise ValueError(
                 f"Par cripto no permitido: {normalized_symbol or '(vacío)'}"
             )
@@ -869,7 +878,7 @@ class AlpacaPaperClient:
     def get_crypto_latest_trade(self, symbol: str) -> dict[str, Any]:
         self.verify_paper_environment()
         normalized_symbol = symbol.strip().upper()
-        if normalized_symbol not in CRYPTO_SCANNER_SYMBOLS:
+        if normalized_symbol not in CRYPTO_SYMBOLS:
             raise ValueError(
                 f"Par cripto no permitido: {normalized_symbol or '(vacío)'}"
             )
@@ -893,3 +902,30 @@ class AlpacaPaperClient:
             )
         return {"price": float(trade.price), "timestamp": trade.timestamp.isoformat()}
 
+    def get_crypto_latest_quote(self, symbol: str) -> dict[str, Any]:
+        """Punto medio entre compra y venta: hay pares que pasan horas sin operar."""
+        self.verify_paper_environment()
+        normalized_symbol = symbol.strip().upper()
+        if normalized_symbol not in CRYPTO_SYMBOLS:
+            raise ValueError(
+                f"Par cripto no permitido: {normalized_symbol or '(vacío)'}"
+            )
+        try:
+            quotes = self._crypto_data_client.get_crypto_latest_quote(
+                CryptoLatestQuoteRequest(symbol_or_symbols=normalized_symbol),
+                feed=CryptoFeed.US,
+            )
+        except Exception as exc:
+            raise AlpacaConnectionError(
+                f"No fue posible consultar la cotización de "
+                f"{normalized_symbol}: {type(exc).__name__}"
+            ) from exc
+        quote = quotes.get(normalized_symbol)
+        if quote is None or not quote.bid_price or not quote.ask_price:
+            raise AlpacaConnectionError(
+                f"Alpaca no devolvió cotización para {normalized_symbol}"
+            )
+        return {
+            "price": (float(quote.bid_price) + float(quote.ask_price)) / 2,
+            "timestamp": quote.timestamp.isoformat(),
+        }

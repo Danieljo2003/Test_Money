@@ -2,6 +2,7 @@
 
 import logging
 import threading
+import time
 import uuid
 from collections.abc import Callable
 from datetime import datetime, timedelta, timezone
@@ -33,7 +34,15 @@ PROTECTION_SECONDS = 60
 MAX_PRICE_AGE = timedelta(minutes=20)
 REFERENCE_ONLY = "Solo referencia: el bróker no permite operarlo."
 MAX_CORRELATION = 0.85
+BARS_USED = 260
+ALPACA_PAUSE = 0.5
+# Días de calendario que cubren esas velas en acciones y en cripto.
+HISTORY = {"1h": ("1Hour", (75, 16)), "1day": ("1Day", (400, 280))}
 ROTATION_ADVANTAGE = 20
+# Libera el dinero de lo que no avanza; en la prueba histórica redujo las pérdidas.
+STALE_AFTER = timedelta(days=10)
+# Solo se compra si el mercado de referencia está sobre su promedio de 200 días.
+MARKET_BENCHMARK = {"acciones_y_etf": "SPY", "criptomonedas": "BTC/USD"}
 # Evita gastar créditos cada minuto si falla el precio de una divisa.
 GUARD_RETRY = timedelta(minutes=5)
 UNCONFIRMED_AFTER = timedelta(minutes=10)
@@ -55,8 +64,14 @@ class MultiAssetError(RuntimeError):
 class MarketData:
     """Reúne velas y precios gastando los mínimos créditos."""
 
-    def __init__(self, twelve: TwelveDataClient, alpaca: AlpacaPaperClient | None):
+    def __init__(
+        self,
+        twelve: TwelveDataClient,
+        alpaca: AlpacaPaperClient | None,
+        pause: Callable[[float], None] = time.sleep,
+    ) -> None:
         self._twelve, self._alpaca = twelve, alpaca
+        self._pause = pause
         self._cache: dict[tuple[str, str], tuple[datetime, list[dict[str, Any]]]] = {}
         self._news: dict[str, tuple[datetime, float | None]] = {}
 
@@ -72,9 +87,27 @@ class MarketData:
         cached = self._cache.get((asset.symbol, interval))
         if cached and (not is_open or not self._expired(asset, interval, cached[0], now)):
             return cached
-        fetched = (now, self._twelve.time_series(asset.symbol, interval))
+        fetched = (now, self._fetch(asset, interval))
         self._cache[(asset.symbol, interval)] = fetched
         return fetched
+
+    def _fetch(self, asset: Asset, interval: str) -> list[dict[str, Any]]:
+        if self._alpaca is None or not asset.on_alpaca:
+            return self._twelve.time_series(asset.symbol, interval)
+        # Alpaca no gasta créditos de Twelve Data, pero comparte 200 consultas
+        # por minuto con el otro bot.
+        self._pause(ALPACA_PAUSE)
+        crypto = asset.kind == "cripto"
+        fetch = (
+            self._alpaca.get_crypto_historical_bars if crypto
+            else self._alpaca.get_historical_bars
+        )
+        timeframe, days = HISTORY[interval]
+        try:
+            bars = fetch(asset.symbol, timeframe=timeframe, days=days[crypto])["bars"]
+        except AlpacaConnectionError as exc:
+            raise MarketDataError(str(exc)) from exc
+        return bars[-BARS_USED:]
 
     def _expired(self, asset, interval, fetched_at, now) -> bool:
         if interval == "1day":
@@ -96,7 +129,7 @@ class MarketData:
             return None
         try:
             trade = (
-                self._alpaca.get_crypto_latest_trade(asset.symbol)
+                self._alpaca.get_crypto_latest_quote(asset.symbol)
                 if asset.kind == "cripto"
                 else self._alpaca.get_latest_trade(asset.symbol)
             )
@@ -452,6 +485,8 @@ class MultiAssetEngine:
             reason = self._level_touched(position)
             if not reason and evaluations[symbol].invalidated:
                 reason = "La tendencia diaria se volvió bajista."
+            if not reason and self._stale(position):
+                reason = f"Sigue en pérdida tras {STALE_AFTER.days} días."
             if reason:
                 actions[symbol] = ("VENDER", reason, position["quantity"])
                 if execute:
@@ -470,6 +505,8 @@ class MultiAssetEngine:
         for item in candidates:
             symbol, asset = item.symbol, UNIVERSE[item.symbol]
             wait = self._rejection(asset, item, blocked)
+            if not wait:
+                wait = self._weak_market(asset, evaluations)
             if not wait:
                 wait = self._correlated(item, evaluations, proposed)
             if wait:
@@ -512,6 +549,21 @@ class MultiAssetEngine:
             return "Tocó el stop loss."
         if position["last_price"] >= position["target"]:
             return "Alcanzó el objetivo."
+        return None
+
+    def _stale(self, position: dict[str, Any]) -> bool:
+        age = self._now() - datetime.fromisoformat(position["opened_at"])
+        return age >= STALE_AFTER and position["last_price"] < position["entry"]
+
+    @staticmethod
+    def _weak_market(asset: Asset, evaluations: dict[str, Evaluation]) -> str | None:
+        benchmark = MARKET_BENCHMARK.get(asset.limit_group)
+        if benchmark is None:
+            return None
+        if benchmark not in evaluations:
+            return f"Sin datos de {benchmark} para medir el mercado general."
+        if not evaluations[benchmark].above_ema_200:
+            return f"Mercado general débil: {benchmark} está bajo su promedio de 200 días."
         return None
 
     def _entry_block(self, alerts: list[str]) -> str | None:
@@ -748,6 +800,7 @@ class MultiAssetEngine:
                 "regimen_1h": item.regime_1h if item else None,
                 "regimen_1d": item.regime_1d if item else None,
                 "estrategia": item.strategy if item else None,
+                "senales": item.signals if item else [],
                 "componentes": item.components if item else None,
                 "beneficio_riesgo": item.reward_risk if item else None,
             })

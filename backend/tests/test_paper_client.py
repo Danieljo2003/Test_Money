@@ -242,7 +242,7 @@ def test_crypto_historical_bars_use_us_feed_and_reject_unapproved_pairs(mocker):
     assert result["feed"] == "us"
     assert result["bars"][0]["close"] == 90_500
     with pytest.raises(ValueError, match="no permitido"):
-        client.get_crypto_historical_bars("DOGE/USD")
+        client.get_crypto_historical_bars("PEPE/USD")
     mock_crypto_client.return_value.get_crypto_bars.assert_called_once()
 
 
@@ -275,7 +275,7 @@ def test_crypto_latest_trade_uses_us_feed_and_validates_pair(mocker):
         "timestamp": timestamp.isoformat(),
     }
     with pytest.raises(ValueError, match="no permitido"):
-        client.get_crypto_latest_trade("DOGE/USD")
+        client.get_crypto_latest_trade("PEPE/USD")
 
 
 def test_crypto_market_order_uses_fractional_quantity_and_gtc(mocker):
@@ -337,7 +337,7 @@ def test_equity_market_exit_supports_fractional_qty_and_day_tif(mocker):
 @pytest.mark.parametrize(
     ("symbol", "timeframe", "days"),
     [
-        ("TSLA", "1Day", 30),
+        ("INTC", "1Day", 30),
         ("SPY", "1Week", 30),
         ("SPY", "1Day", 3651),
     ],

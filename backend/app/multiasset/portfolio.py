@@ -16,7 +16,9 @@ GROUP_LIMITS = {
     "materias_primas": 0.15,
 }
 CASH_RESERVE = 0.20
-MAX_PER_ASSET = 0.10
+# Por debajo del 10% permitido: caben más posiciones dentro de cada clase.
+MAX_PER_ASSET = 0.07
+MAX_PER_CRYPTO = 0.035
 RISK_PER_TRADE = 0.01
 MAX_DAILY_LOSS = 0.03
 MAX_DRAWDOWN = 0.10
@@ -168,7 +170,7 @@ class Portfolio:
         loss_per_unit = -asset.profit(1, entry, stop)
         quantity = min(
             equity * RISK_PER_TRADE / loss_per_unit,
-            MAX_PER_ASSET * equity / unit,
+            (MAX_PER_CRYPTO if asset.kind == "cripto" else MAX_PER_ASSET) * equity / unit,
             *(value / unit for value in room.values()),
         )
         quantity = round(
@@ -214,6 +216,7 @@ class Portfolio:
             "exit": price,
             "net_pnl": gross - exit_fee - entry_fee,
             "reason": reason,
+            "strategy": position.get("strategy"),
             "opened_at": position["opened_at"],
             "closed_at": now.isoformat(),
             "on_alpaca": position.get("on_alpaca", False),
@@ -274,6 +277,19 @@ class Portfolio:
         }
         return {**totals, "groups": rows}
 
+    def by_strategy(self) -> list[dict[str, Any]]:
+        """Qué ha ganado o perdido cada estrategia en operaciones cerradas."""
+        rows: dict[str | None, dict[str, Any]] = {}
+        for trade in list(self.data["trades"]):
+            name = trade.get("strategy")
+            row = rows.setdefault(
+                name, {"strategy": name, "trades": 0, "won": 0, "net_pnl": 0.0}
+            )
+            row["trades"] += 1
+            row["won"] += trade["net_pnl"] > 0
+            row["net_pnl"] += trade["net_pnl"]
+        return sorted(rows.values(), key=lambda row: -row["net_pnl"])
+
     def summary(self, now: datetime) -> dict[str, Any]:
         data, equity = self.data, self.equity()
         results = [trade["net_pnl"] for trade in data["trades"]]
@@ -299,6 +315,7 @@ class Portfolio:
             "equity": equity,
             "cash": data["cash"],
             "money": self.money(),
+            "strategies": self.by_strategy(),
             "daily_loss": self.daily_loss(),
             "drawdown": 1 - equity / data["peak_equity"],
             "max_drawdown": data["max_drawdown"],
