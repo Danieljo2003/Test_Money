@@ -38,7 +38,7 @@ def test_bot_changes_reach_the_bot_of_the_user(authenticated_api_headers, mocker
 
 
 def test_trades_come_from_the_account_of_the_user(authenticated_api_headers, mocker):
-    alpaca = mocker.patch("app.main.get_user_client").return_value
+    alpaca = mocker.patch("app.main.get_own_client").return_value
     alpaca.get_filled_orders.return_value = [
         {
             "symbol": "SPY",

@@ -68,6 +68,14 @@ class Settings(BaseSettings):
         validation_alias="TWELVE_DATA_API_KEY",
     )
 
+    # Parte de la cuenta de Alpaca para el bot multiactivo; se cambia en el panel.
+    multiasset_share: float = Field(
+        default=0.20,
+        ge=0.05,
+        le=1,
+        validation_alias="MULTIASSET_SHARE",
+    )
+
     multiasset_capital: float = Field(
         default=100_000,
         gt=0,
@@ -113,7 +121,7 @@ class Settings(BaseSettings):
     # TELEGRAM
     # Distingue este bot de otros que escriben en el mismo chat.
     bot_name: str = Field(
-        default="Casper",
+        default="Test Money",
         validation_alias="BOT_NAME",
     )
 

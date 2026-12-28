@@ -8,7 +8,7 @@ from sqlalchemy.orm import Session
 import pytest
 from pydantic import ValidationError
 
-from app.brokers.alpaca.client import AlpacaConnectionError
+from app.brokers.alpaca.client import AlpacaConnectionError, PaperAccountSnapshot
 from app.brokers.alpaca.paper_trading import (
     INTRADAY_STRATEGIES,
     RISK_PER_TRADE_BY_LEVEL,
@@ -66,7 +66,7 @@ class FakePaperClient:
     def get_positions(self):
         return list(self.positions)
 
-    def get_open_orders(self):
+    def get_open_orders(self, symbol=None):
         return list(self.open_orders)
 
     def cancel_order(self, order_id):
@@ -1655,3 +1655,32 @@ def test_closing_after_hours_says_if_the_stop_is_missing(candle_short, mocker):
     assert "conserva" in bot.close_positions(["TSLA"])[0]["message"]
     bot._client.open_orders = []
     assert "no tiene stop" in bot.close_positions(["TSLA"])[0]["message"]
+
+
+@pytest.mark.parametrize("mode", ["trend", "long_short"])
+def test_the_part_of_the_other_bot_is_respected(request, mode):
+    from app.multiasset.shared_account import Reservation, SharedAccountClient
+
+    fixture = "breakout_bot" if mode == "trend" else "intraday_bot"
+    bot, _ = request.getfixturevalue(fixture)
+    broker = bot._client
+    bot._run_cycle()
+    sent = lambda: [*broker.submitted_orders, *broker.bracket_orders]  # noqa: E731
+    first = sent()[0]["symbol"]
+    broker.submitted_orders.clear()
+    broker.bracket_orders.clear()
+    with Session(bot._engine) as session:
+        session.query(Order).delete()
+        session.query(TradingSignal).delete()
+        session.commit()
+
+    broker.get_account_snapshot = lambda: PaperAccountSnapshot(
+        "CUENTA1", "ACTIVE", "USD", 100_000.0, 100_000.0, 200_000.0, 100_000.0,
+        False, False, False, True,
+    )
+    client = SharedAccountClient(broker, lambda: Reservation({first: 10.0}, 85_000.0))
+    bot._client, bot._reserved_symbols = client, client.reserved_symbols
+    bot._run_cycle()
+    orders = sent()
+    assert orders and first not in {order["symbol"] for order in orders}
+    assert sum(order["quantity"] * 100 for order in orders) <= 15_000

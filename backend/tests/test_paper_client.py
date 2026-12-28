@@ -484,7 +484,7 @@ def test_market_data_api_returns_feed_and_bars(mocker, authenticated_api_headers
 
 
 def test_positions_api_returns_paper_positions(mocker, authenticated_api_headers):
-    mock_client = mocker.patch("app.main.AlpacaPaperClient")
+    mock_client = mocker.patch("app.main.get_own_client")
     mock_client.return_value.get_positions.return_value = [
         {"symbol": "SPY", "quantity": 2}
     ]

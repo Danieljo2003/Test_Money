@@ -68,11 +68,14 @@ class FakeAlpaca:
         self.orders, self.submitted, self.held = {}, [], []
         self.fail_submit = False
         self.account, self.fills = "CUENTA1", []
+        self.cash = self.equity = 100_000.0
 
     def get_account_snapshot(self):
         if self.account is None:
             raise AlpacaConnectionError("sin conexión")
-        return SimpleNamespace(account_number=self.account)
+        return SimpleNamespace(
+            account_number=self.account, cash=self.cash, equity=self.equity
+        )
 
     def get_filled_orders(self, days):
         return self.fills
@@ -362,37 +365,39 @@ def test_api_exposes_status_and_guards_start(
     assert response.status_code == 409
 
 
-def test_engines_do_not_share_an_alpaca_account(
-    tmp_path, monkeypatch, authenticated_api_headers
+def test_both_bots_can_run_in_the_same_account(
+    monkeypatch, authenticated_api_headers
 ):
-    from types import SimpleNamespace
-
     from fastapi.testclient import TestClient
 
     import app.main as main
 
-    monkeypatch.setenv("ALPACA_API_KEY", "cuenta-casper")
     engine = SimpleNamespace(
         armed=True, start=lambda: None, status=lambda: {"armed": True}
     )
     monkeypatch.setattr(main, "_multiasset", engine)
-    client = TestClient(main.app, headers=authenticated_api_headers)
-    start = {"confirmation": "START_PAPER"}
 
     async def start_bot():
         return {"armed": True}
 
     bot = SimpleNamespace(armed=True, start=start_bot)
     monkeypatch.setattr(main, "get_paper_bot", lambda _: bot)
-    for key, expected in (("cuenta-casper", 409), ("otra-cuenta", 200)):
-        bot.settings = SimpleNamespace(alpaca_api_key=key)
-        monkeypatch.setattr(main, "_paper_bots", {1: bot})
-        monkeypatch.setattr(
-            main, "get_user_trading_context",
-            lambda _: SimpleNamespace(settings=bot.settings),
-        )
-        assert client.post("/api/bot/start", json=start).status_code == expected
-        assert client.post("/api/multiasset/start", json=start).status_code == expected
+    monkeypatch.setattr(main, "_paper_bots", {1: bot})
+    client = TestClient(main.app, headers=authenticated_api_headers)
+    start = {"confirmation": "START_PAPER"}
+    assert client.post("/api/bot/start", json=start).status_code == 200
+    assert client.post("/api/multiasset/start", json=start).status_code == 200
+
+
+def test_only_the_shared_account_hides_the_other_bot(monkeypatch):
+    import app.main as main
+    from app.multiasset.shared_account import SharedAccountClient
+
+    monkeypatch.setenv("ALPACA_API_KEY", "cuenta-compartida")
+    monkeypatch.setattr(main, "AlpacaPaperClient", lambda settings: "cliente")
+    shared = SimpleNamespace(alpaca_api_key="cuenta-compartida")
+    assert isinstance(main.own_client(shared), SharedAccountClient)
+    assert main.own_client(SimpleNamespace(alpaca_api_key="otra")) == "cliente"
 
 
 def test_env_file_with_bom_keeps_first_variable(tmp_path, monkeypatch):
@@ -438,7 +443,7 @@ def test_telegram_messages_carry_the_bot_name(monkeypatch):
         service.session, "post", lambda url, json, timeout: sent.append(json) or Response()
     )
     assert service.send_message("COMPRA AAPL")
-    assert sent[0]["text"] == "👻 Casper | COMPRA AAPL"
+    assert sent[0]["text"] == "👻 Test Money | COMPRA AAPL"
 
 
 @pytest.mark.parametrize("halted", [False, True])
@@ -776,3 +781,148 @@ def test_crypto_quote_uses_the_midpoint():
     with pytest.raises(ValueError):
         client.get_crypto_latest_quote("PEPE/USD")
     assert normalize_symbol("DOGEUSD") == "DOGE/USD"
+
+
+def alpaca_position(symbol, quantity, price=100.0):
+    return {
+        "symbol": symbol, "quantity": quantity, "side": "long",
+        "average_entry_price": price, "market_value": quantity * price,
+        "cost_basis": quantity * price, "unrealized_pl": 0.0,
+        "unrealized_pl_percent": 0.0,
+    }
+
+
+def test_share_sets_the_capital_without_counting_as_profit(tmp_path):
+    alpaca = FakeAlpaca()
+    engine = engine_for(tmp_path, {"AAPL": 0.004}, alpaca)
+    engine._default_share = 0.2
+    engine.protect()
+    book = engine.portfolio
+    assert (book.equity(), book.data["capital"], book.data["share"]) == (20_000, 20_000, 0.2)
+
+    book.open("EUR/USD", 5000, 1.0, 0.9, 1.3, "tendencia", NOW)
+    book.positions["EUR/USD"]["last_price"] = 1.1
+    book.data["peak_equity"] = 25_625
+    drawdown = 1 - book.equity() / book.data["peak_equity"]
+    engine.set_share(0.4)
+    assert book.equity() == pytest.approx(40_000)
+    assert book.equity() - book.data["capital"] == pytest.approx(500)
+    assert 1 - book.equity() / book.data["peak_equity"] == pytest.approx(drawdown)
+    assert not book.daily_limit_reached()
+
+    cash = book.data["cash"]
+    with pytest.raises(MultiAssetError, match="invertidos"):
+        engine.set_share(0.05)
+    assert (book.data["cash"], book.data["share"]) == (cash, 0.4)
+    engine._armed.set()
+    with pytest.raises(MultiAssetError, match="Pausa"):
+        engine.set_share(0.5)
+
+
+def test_share_endpoint_validates_the_percentage(
+    tmp_path, monkeypatch, authenticated_api_headers
+):
+    from fastapi.testclient import TestClient
+
+    import app.main as main
+
+    engine = engine_for(tmp_path, {}, FakeAlpaca())
+    monkeypatch.setattr(main, "_multiasset", engine)
+    client = TestClient(main.app, headers=authenticated_api_headers)
+    for wrong in (0, 4.9, 101):
+        response = client.post("/api/multiasset/share", json={"share_percent": wrong})
+        assert response.status_code == 422
+    response = client.post("/api/multiasset/share", json={"share_percent": 30})
+    assert response.json()["share"] == 0.3
+    assert response.json()["portfolio"]["equity"] == pytest.approx(30_000)
+
+
+@pytest.mark.parametrize(("cash", "bought"), [(100_000, True), (1_000, True), (5, False)])
+def test_purchases_never_exceed_the_real_cash(tmp_path, cash, bought):
+    alpaca = FakeAlpaca()
+    engine = engine_for(tmp_path, {"AAPL": 0.004}, alpaca)
+    alpaca.cash = cash
+    report = engine.run_cycle()
+    orders = [o for o in alpaca.submitted if o["symbol"] == "AAPL"]
+    assert bool(orders) is bought
+    if bought:
+        assert sum(o["quantity"] * 100 for o in alpaca.submitted) <= cash
+    else:
+        assert "efectivo libre" in decision(report, "AAPL")["motivo"]
+
+
+def test_short_proceeds_are_not_free_cash(tmp_path):
+    alpaca = FakeAlpaca()
+    engine = engine_for(tmp_path, {"AAPL": 0.004}, alpaca)
+    alpaca.held = [alpaca_position("NVDA", -200)]
+    alpaca.cash = 20_000
+    engine.run_cycle()
+    assert not alpaca.submitted
+
+
+def shared_client(engine, positions, *, cash, orders=()):
+    from app.brokers.alpaca.client import PaperAccountSnapshot
+    from app.multiasset.shared_account import SharedAccountClient
+
+    account = PaperAccountSnapshot(
+        "CUENTA1", "ACTIVE", "USD", cash, 100_000, 200_000, 100_000,
+        False, False, False, True,
+    )
+    raw = SimpleNamespace(
+        get_positions=lambda: positions,
+        get_account_snapshot=lambda: account,
+        get_open_orders=lambda symbol=None: list(orders),
+        get_recent_orders=lambda days: list(orders),
+        get_filled_orders=lambda days: list(orders),
+        verify_paper_environment=lambda: "ok",
+    )
+    return SharedAccountClient(raw, engine.reservation)
+
+
+def test_the_other_bot_sees_only_its_part(tmp_path):
+    engine = engine_for(tmp_path, {}, FakeAlpaca())
+    engine._default_share = 0.2
+    engine.protect()
+    orders = [{"client_order_id": "ma-1"}, {"client_order_id": "pb-1"}]
+    spy = alpaca_position("SPY", 300)
+    client = shared_client(engine, [spy], cash=70_000, orders=orders)
+    # Sin haberlo iniciado nunca, no aparta dinero.
+    assert client.get_account_snapshot().cash == 70_000
+
+    engine.portfolio.data["started_at"] = NOW.isoformat()
+    add_alpaca_position(engine, "AAPL")
+    engine.portfolio.pending["ma-2"] = {
+        "symbol": "KO", "side": "buy", "quantity": 5, "price": 100,
+    }
+    positions = [spy, alpaca_position("AAPL", 10), alpaca_position("KO", 5)]
+    client = shared_client(engine, positions, cash=68_500, orders=orders)
+    assert [p["symbol"] for p in client.get_positions()] == ["SPY"]
+    assert client.reserved_symbols() == {"AAPL", "KO"}
+    snapshot = client.get_account_snapshot()
+    # 20 000 del multiactivo menos 1 000 ya invertidos en AAPL.
+    assert snapshot.cash == pytest.approx(68_500 - 19_000)
+    assert snapshot.buying_power == pytest.approx(100_000 - 31_500 - 19_000)
+    assert snapshot.equity == 100_000
+    for method in (client.get_open_orders, client.get_recent_orders, client.get_filled_orders):
+        assert [o["client_order_id"] for o in method()] == ["pb-1"]
+    assert client.verify_paper_environment() == "ok"
+
+
+def test_a_position_of_both_bots_is_split(tmp_path):
+    engine = engine_for(tmp_path, {}, FakeAlpaca())
+    engine.protect()
+    add_alpaca_position(engine, "AAPL")
+    both = shared_client(engine, [alpaca_position("AAPL", 30)], cash=0).get_positions()
+    assert (both[0]["quantity"], both[0]["market_value"]) == (20, pytest.approx(2000))
+    # La comisión cripto deja un poco menos de lo registrado: no es del otro bot.
+    assert not shared_client(engine, [alpaca_position("AAPL", 9.97)], cash=0).get_positions()
+
+
+def test_the_other_bot_waits_until_the_account_is_known(tmp_path):
+    alpaca = FakeAlpaca()
+    alpaca.account = None
+    engine = engine_for(tmp_path, {}, alpaca)
+    with pytest.raises(AlpacaConnectionError):
+        engine.reservation()
+    alpaca.account = "CUENTA1"
+    assert engine.reservation().quantities == {}

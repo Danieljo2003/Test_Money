@@ -56,9 +56,9 @@ button.small { min-height: 32px; padding: 0 12px; font-size: 13px; }
 button.link { min-height: 0; padding: 0; border: 0; background: none; text-decoration: underline; text-decoration-color: #4a5868; text-underline-offset: 3px; }
 
 .shell { max-width: 1560px; margin: 0 auto; padding: 20px 28px 48px; }
-.topbar { display: flex; align-items: center; justify-content: space-between; gap: 16px; margin-bottom: 16px; }
-.topbar h1 { font-size: 18px; font-weight: 650; }
-.topbar h1 span { margin-left: 8px; padding: 2px 8px; border: 1px solid var(--line); border-radius: 6px; color: var(--muted); font-size: 12px; font-weight: 500; }
+.topbar { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 16px; margin-bottom: 16px; }
+.brand { font-size: 18px; font-weight: 650; }
+.brand span { margin-left: 8px; padding: 2px 8px; border: 1px solid var(--line); border-radius: 6px; color: var(--muted); font-size: 12px; font-weight: 500; }
 .alert { margin-bottom: 12px; padding: 12px 16px; border: 1px solid #6b3436; border-radius: 10px; background: #1f1417; }
 .success { margin-bottom: 12px; padding: 12px 16px; border: 1px solid #24594a; border-radius: 10px; background: #13231f; color: var(--gain); }
 
@@ -72,6 +72,12 @@ button.link { min-height: 0; padding: 0; border: 0; background: none; text-decor
 .auth-switch { margin-top: 20px; color: var(--muted); text-align: center; }
 .auth-forgot { margin-top: 14px; text-align: right; }
 .auth-note { margin-top: 16px; }
+.site-nav { display: flex; gap: 4px; margin-right: auto; padding: 4px; border: 1px solid var(--line); border-radius: 12px; background: var(--surface); }
+.site-nav a { padding: 8px 14px; border-radius: 8px; color: var(--muted); font-weight: 600; text-decoration: none; }
+.site-nav a:hover { background: var(--raised); color: var(--text); }
+.site-nav a[aria-current="page"] { background: var(--raised); color: var(--text); box-shadow: inset 0 -2px var(--buy); }
+.site-nav a:focus-visible { outline: 2px solid var(--buy); outline-offset: 2px; }
+.shell .auth-page { min-height: 70vh; }
 .topbar-meta { display: grid; justify-items: end; gap: 2px; }
 .auth-actions { display: grid; justify-items: end; gap: 4px; }
 
@@ -186,10 +192,9 @@ th:last-child, td:last-child { padding-right: 0; }
 @media (prefers-reduced-motion: reduce) {
   * { animation: none !important; transition: none !important; }
 }
-.page-link { color: var(--text); font-weight: 600; text-decoration-color: #4a5868; text-underline-offset: 3px; }
 
-/* Motor multiactivo Casper: sus reglas no salen de esta página. */
-.casper {
+/* Bot multiactivo: sus reglas no salen de esta página. */
+.multiasset {
   --panel: var(--surface);
   --panel-soft: var(--raised);
   --border: var(--line);
@@ -228,6 +233,12 @@ th:last-child, td:last-child { padding-right: 0; }
   .money-figures dd { margin: 0; font-size: 32px; font-weight: 650; line-height: 1.25; letter-spacing: -.02em; }
   tfoot th, tfoot td { border-top: 1px solid var(--muted); color: var(--text); font-weight: 650; }
   tfoot th { font-size: inherit; }
+  .share-form { display: grid; gap: 6px; margin-top: 18px; padding-top: 14px; border-top: 1px solid var(--border); }
+  .share-form label { font-weight: 600; }
+  .share-form div { display: flex; align-items: center; gap: 8px; }
+  .share-form input { width: 84px; min-height: 36px; padding: 0 10px; border: 1px solid var(--border); border-radius: 6px; background: var(--page); color: var(--text); font: inherit; }
+  .share-form small { color: var(--muted); font-size: 13px; }
+  .share-form :disabled { opacity: .55; }
   .engine-figures { display: flex; flex-wrap: wrap; gap: 14px 32px; margin: 14px 0; }
   .engine-figures dt { color: var(--muted); font-size: 13px; }
   .engine-figures dd { margin: 0; font-size: 17px; font-weight: 600; }

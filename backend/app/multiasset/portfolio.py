@@ -44,6 +44,7 @@ class Portfolio:
         capital = self._capital
         return {
             "account": None,
+            "share": None,
             "capital": capital,
             "cash": capital,
             "started_at": None,
@@ -103,6 +104,26 @@ class Portfolio:
             unknown.unlink()
         return True
 
+    def allocate(self, share: float, amount: float) -> None:
+        """Ajusta la cartera a `amount` USD, sin contar el cambio como ganancia."""
+        data, equity = self.data, self.equity()
+        change = amount - equity
+        if data["cash"] + change < 0 or data["capital"] + change <= 0:
+            raise ValueError(
+                f"Hay {equity - data['cash']:,.0f} USD invertidos, más que los "
+                f"{amount:,.0f} USD de esa parte. Espera a que se cierren posiciones."
+            )
+        ratio = amount / equity
+        data["share"] = share
+        data["cash"] += change
+        data["capital"] += change
+        # En proporción, para conservar la caída y la pérdida del día en porcentaje.
+        data["peak_equity"] *= ratio
+        data["day_start_equity"] *= ratio
+        for point in data["equity_curve"]:
+            point["equity"] = round(point["equity"] * ratio, 2)
+        self.save()
+
     def other_accounts(self) -> list[dict[str, Any]]:
         """Carteras guardadas de otras cuentas que aún tienen posiciones."""
         prefix = f"{self._path.stem}-"
@@ -143,9 +164,9 @@ class Portfolio:
             self.position_value(s, p) for s, p in list(self.positions.items())
             if UNIVERSE[s].limit_group == group
         )
-        return held + self._pending_notional(group)
+        return held + self.pending_notional(group)
 
-    def _pending_notional(self, group: str | None = None) -> float:
+    def pending_notional(self, group: str | None = None) -> float:
         return sum(
             o["quantity"] * UNIVERSE[o["symbol"]].unit_value(o["price"])
             for o in list(self.pending.values())
@@ -160,7 +181,7 @@ class Portfolio:
             "clase": GROUP_LIMITS[asset.limit_group] * equity
             - self.group_exposure(asset.limit_group),
             "efectivo": (
-                self.data["cash"] - self._pending_notional() - CASH_RESERVE * equity
+                self.data["cash"] - self.pending_notional() - CASH_RESERVE * equity
             ) / (1 + asset.cost_rate),
         }
         for name, value in room.items():

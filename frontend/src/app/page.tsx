@@ -1,12 +1,11 @@
 "use client";
 
-import Link from "next/link";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { BotBar } from "@/components/bot-bar";
-import { AuthActions } from "@/components/auth-actions";
 import { EquityChart } from "@/components/equity-chart";
 import { MarketChart } from "@/components/market-chart";
 import { Rules } from "@/components/rules";
+import { SiteHeader } from "@/components/site-header";
 import { History, Positions } from "@/components/tables";
 import { TradingAccountSetup } from "@/components/trading-account-setup";
 import { describe, Watchlist } from "@/components/watchlist";
@@ -55,6 +54,8 @@ export default function Home() {
   if (tradingAccount.error) {
     return (
       <main className="shell">
+        <SiteHeader />
+        <h1 className="sr-only">Bot de 5 minutos</h1>
         <p className="alert" role="alert">{tradingAccount.error}</p>
         <button type="button" onClick={tradingAccount.refresh}>
           Reintentar
@@ -64,13 +65,22 @@ export default function Home() {
   }
   if (!tradingAccount.data) {
     return (
-      <main className="auth-page">
-        <p className="muted">Comprobando tu cuenta…</p>
+      <main className="shell">
+        <SiteHeader />
+        <h1 className="sr-only">Bot de 5 minutos</h1>
+        <div className="auth-page">
+          <p className="muted">Comprobando tu cuenta…</p>
+        </div>
       </main>
     );
   }
   if (!tradingAccount.data.connected) {
-    return <TradingAccountSetup onConnected={tradingAccount.refresh} />;
+    return (
+      <main className="shell">
+        <SiteHeader />
+        <TradingAccountSetup onConnected={tradingAccount.refresh} />
+      </main>
+    );
   }
 
   return (
@@ -120,10 +130,7 @@ function Dashboard({ accountNumber }: { accountNumber?: string | null }) {
 
   return (
     <main className="shell">
-      <header className="topbar">
-        <h1>
-          Test Money <span>Paper</span>
-        </h1>
+      <SiteHeader>
         <div className="topbar-meta">
           <p className="muted">
             {scan.data
@@ -132,9 +139,8 @@ function Dashboard({ accountNumber }: { accountNumber?: string | null }) {
           </p>
           {accountNumber && <small>Cuenta Paper: {accountNumber}</small>}
         </div>
-        <Link className="page-link" href="/casper">Casper</Link>
-        <AuthActions />
-      </header>
+      </SiteHeader>
+      <h1 className="sr-only">Bot de 5 minutos</h1>
 
       {problems.map((problem) => (
         <p className="alert" role="alert" key={problem}>

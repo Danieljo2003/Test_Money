@@ -3,7 +3,7 @@ import hashlib
 import logging
 import threading
 import time as time_module
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from dataclasses import asdict, dataclass, replace
 from datetime import date, datetime, time, timedelta, timezone
 from decimal import ROUND_DOWN, Decimal
@@ -204,11 +204,14 @@ class PaperTradingBot:
         *,
         risk_manager: RiskManager | None = None,
         trading_account_id: int = 1,
+        reserved_symbols: Callable[[], Iterable[str]] = tuple,
     ) -> None:
         if not settings.database_url.strip():
             raise PaperBotError("DATABASE_URL es requerido para habilitar el bot.")
         client.verify_paper_environment()
         self._client = client
+        # Activos que opera otro bot en la misma cuenta.
+        self._reserved_symbols = reserved_symbols
         self._settings = settings
         self._trading_account_id = trading_account_id
         self._engine = create_database_engine(settings.database_url)
@@ -242,10 +245,6 @@ class PaperTradingBot:
     @property
     def armed(self) -> bool:
         return self._armed.is_set()
-
-    @property
-    def settings(self) -> Settings:
-        return self._settings
 
     def _notify(self, message: str) -> None:
         """Avisa por Telegram sin retrasar ni detener el ciclo de operación."""
@@ -1219,6 +1218,7 @@ class PaperTradingBot:
         if len(held_symbols) >= EQUITY_BREAKOUT_RISK.max_open_positions:
             return 0
         busy = {item["symbol"] for item in (*positions, *open_orders)}
+        busy.update(self._reserved_symbols())
         candidates = []
         bought = 0
         for symbol in self._active_symbols:
@@ -1402,6 +1402,7 @@ class PaperTradingBot:
     ) -> int:
         """Abre largos o cortos con la última vela; devuelve cuántos abrió."""
         busy = {item["symbol"] for item in (*positions, *open_orders)}
+        busy.update(self._reserved_symbols())
         open_count = len({item["symbol"] for item in positions})
         if open_count >= strategy.risk.max_open_positions:
             self._last_decision = (
@@ -1429,7 +1430,7 @@ class PaperTradingBot:
 
         risk_manager = RiskManager(strategy.risk)
         exposure = sum(abs(float(item["market_value"])) for item in positions)
-        opened = 0
+        opened, spent = 0, 0.0
         for _, symbol, signal, bar_time in sorted(candidates, key=lambda item: item[:2]):
             if not self._armed.is_set():
                 break
@@ -1462,7 +1463,8 @@ class PaperTradingBot:
                     # Lo recibido por un corto suma al efectivo, pero no es
                     # dinero libre: se cuenta la exposición de ambos lados.
                     buying_power=max(
-                        min(account.buying_power, account.equity - exposure), 0.0
+                        min(account.buying_power - spent, account.equity - exposure),
+                        0.0,
                     ),
                     daily_pnl=account.equity - account.last_equity,
                     weekly_pnl=risk_state.weekly_pnl,
@@ -1529,6 +1531,7 @@ class PaperTradingBot:
                 f"{symbol}: apuesta a que {'sube' if side == 'long' else 'baja'}."
             )
             exposure += float(decision["notional"])
+            spent += float(decision["notional"])
             open_count += 1
             open_orders.append({"symbol": symbol})
             opened += 1
@@ -2669,7 +2672,7 @@ class PaperTradingBot:
             for symbol in self._active_symbols:
                 if not self._armed.is_set():
                     break
-                if symbol in breakout_symbols:
+                if symbol in breakout_symbols or symbol in self._reserved_symbols():
                     continue
                 self._process_symbol(
                     symbol,
@@ -2678,6 +2681,7 @@ class PaperTradingBot:
                     open_orders=open_orders,
                     risk_state=state,
                 )
+        reserved = set(self._reserved_symbols())
         crypto_symbols = (
             self._active_crypto_symbols
             if self._settings.crypto_entries_enabled
@@ -2686,6 +2690,8 @@ class PaperTradingBot:
         for symbol in crypto_symbols:
             if not self._armed.is_set():
                 break
+            if symbol in reserved:
+                continue
             self._process_crypto_symbol(
                 symbol,
                 account=account,

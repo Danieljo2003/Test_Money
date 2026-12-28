@@ -123,13 +123,13 @@ El nivel seleccionado ajusta el riesgo máximo planificado por operación hasta 
 
 El modelo ML usa solamente indicadores técnicos, volumen y precios históricos; no incorpora sentimiento/noticias. En la consulta real de SPY probada durante el desarrollo obtuvo AUC OOS `0.517` y Brier `0.227` con 238 muestras de prueba, sin evidencia de ventaja predictiva. No se guarda ni reentrena automáticamente.
 
-## Motor multiactivo
+## Bot multiactivo
 
 `backend/app/multiasset` analiza divisas, cripto, acciones, ETF y oro cada 15 minutos con reglas fijas y verificables; no consulta un modelo de lenguaje. Arranca en pausa y solo funciona en simulación.
 
 1. Crea una clave en Twelve Data y agrégala en `backend\.env` como `TWELVE_DATA_API_KEY`.
-2. Ajusta `MULTIASSET_CAPITAL` (100000 por defecto) y, si quieres descontar impuestos, `ESTIMATED_TAX_RATE`.
-3. Reinicia el backend y usa **Analizar sin operar** o **Iniciar simulación** en la página **Casper** (`/casper`), que pide iniciar sesión como el resto del panel.
+2. Si quieres, ajusta `MULTIASSET_SHARE` (parte inicial de la cuenta de Alpaca, 0.20 por defecto) y `ESTIMATED_TAX_RATE`. `MULTIASSET_CAPITAL` solo se usa sin cuenta de Alpaca.
+3. Reinicia el backend y usa **Analizar sin operar** o **Iniciar simulación** en la página **Bot multiactivo** (`/multiactivo`), que pide iniciar sesión como el resto del panel.
 
 - **Análisis:** el régimen se mide en velas de 1 hora y diarias. Los indicadores se calculan localmente para no gastar créditos. El stop está a 2 ATR diarios; el objetivo, a 5 ATR o, en rebotes, en la resistencia de 20 días.
 - **Estrategias:** evalúa cinco en cada activo y usa la de mejor puntuación: tendencia, rebote en mercado lateral, impulso (sube más de 1 ATR desde el último cierre diario), ruptura del máximo de 55 días y patrones de velas de 1 hora. Las tres últimas exigen un precio sobre su promedio de 200 días. Todas compran; ninguna opera en corto.
@@ -139,9 +139,10 @@ El modelo ML usa solamente indicadores técnicos, volumen y precios históricos;
 - **Salidas:** cierra al tocar el stop o el objetivo, si la tendencia diaria se vuelve bajista o si sigue en pérdida tras 10 días. El motor vigila stops y objetivos cada minuto en activos de Alpaca y cada 15 minutos en divisas y oro. La vigilancia continúa en pausa, tras la parada por caída del 10% y al reiniciar el backend. No quedan alojados en Alpaca: si el backend se apaga, no hay stop.
 - **Créditos:** se respetan 8 por minuto y 800 por día; divisas y oro gastan unos 610. El primer análisis tarda unos minutos. Si Twelve Data rechaza la clave, el motor se pausa y muestra el error.
 - **Datos ausentes:** no hay calendario económico, así que no se evitan eventos de alto impacto. Los costos son estimaciones definidas en `universe.py`.
-- **Estado:** la cartera activa se guarda en `backend/data/multiasset.json`. `MULTIASSET_CAPITAL` solo se aplica al crear la cartera de una cuenta.
+- **Estado:** la cartera activa se guarda en `backend/data/multiasset.json`.
 - **Cambio de cuenta:** cada cuenta de Alpaca tiene su cartera. Al arrancar, el motor identifica la cuenta conectada, guarda la anterior en `multiasset-<cuenta>.json` y carga la que corresponde. Después registra como cerrado lo que ya no esté en Alpaca. Las posiciones de una cuenta desconectada no se vigilan. Mientras no pueda identificar la cuenta, no opera.
-- **Convivencia:** Casper opera con la cuenta Alpaca de `backend\.env` y es uno solo para todo el backend: cualquier usuario con sesión puede verlo, iniciarlo y pausarlo. No puede funcionar a la vez que el bot de 5 minutos en esa misma cuenta, y no toca las posiciones de otros bots: si la cuenta ya tiene una posición u orden en un activo, Casper lo opera en su simulación interna.
+- **Reparto de la cuenta:** este bot y el de 5 minutos pueden operar a la vez en la cuenta Alpaca de `backend\.env`. El multiactivo usa el porcentaje que se guarda en su panel (20% al empezar) y, desde que se inicia por primera vez, el de 5 minutos solo dispone del resto. El porcentaje se cambia en pausa, se calcula sobre el valor de la cuenta en ese momento y no puede ser menor que lo ya invertido. El bot multiactivo nunca compra más que el efectivo real de la cuenta.
+- **Convivencia:** el bot de 5 minutos no ve ni toca las posiciones y órdenes del multiactivo, ni compra sus activos. Si la cuenta ya tiene una posición u orden de otro bot en un activo, el multiactivo lo opera en su simulación interna. Los límites de pérdida del bot de 5 minutos se miden sobre toda la cuenta, así que incluyen los resultados del multiactivo. Hay un solo bot multiactivo para todo el backend: cualquier usuario con sesión puede verlo, iniciarlo, pausarlo y cambiar su parte.
 
 `GET /api/multiasset/decisions` devuelve el último ciclo en el formato JSON acordado. `GET /api/multiasset/status` agrega la cartera y el detalle; `POST .../analyze`, `.../start`, `.../pause` y `.../confirm-review` controlan el motor.
 

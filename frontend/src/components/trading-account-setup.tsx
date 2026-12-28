@@ -43,7 +43,7 @@ export function TradingAccountSetup({
   }
 
   return (
-    <main className="auth-page">
+    <div className="auth-page">
       <section className="auth-card" aria-labelledby="trading-account-title">
         <h1 id="trading-account-title">Conecta tu cuenta Alpaca Paper</h1>
         <p className="muted">
@@ -87,6 +87,6 @@ export function TradingAccountSetup({
           nunca vuelven a mostrarse.
         </small>
       </section>
-    </main>
+    </div>
   );
 }

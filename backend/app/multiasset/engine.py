@@ -6,6 +6,7 @@ import time
 import uuid
 from collections.abc import Callable
 from datetime import datetime, timedelta, timezone
+from math import floor
 from typing import Any
 
 from app.brokers.alpaca.client import AlpacaConnectionError, AlpacaPaperClient
@@ -15,7 +16,12 @@ from app.multiasset.analysis import (
     Evaluation,
     evaluate,
 )
-from app.multiasset.portfolio import Portfolio
+from app.multiasset.portfolio import MINIMUM_NOTIONAL, Portfolio
+from app.multiasset.shared_account import (
+    ORDER_PREFIX,
+    QUANTITY_TOLERANCE,
+    Reservation,
+)
 from app.multiasset.twelve_data import (
     INTERVALS,
     KEY_REJECTED,
@@ -48,8 +54,6 @@ GUARD_RETRY = timedelta(minutes=5)
 UNCONFIRMED_AFTER = timedelta(minutes=10)
 # Alpaca puede tardar en listar una posición recién abierta.
 SETTLING = timedelta(minutes=2)
-# Alpaca descuenta en el activo la comisión cripto: ese faltante no es una venta.
-QUANTITY_TOLERANCE = 0.01
 FINAL_STATUSES = {"filled", "canceled", "expired", "rejected"}
 
 
@@ -172,7 +176,9 @@ class MultiAssetEngine:
         *,
         now=lambda: datetime.now(timezone.utc),
         notify: Callable[[str], None] = lambda message: None,
+        default_share: float = 1.0,
     ) -> None:
+        self._default_share = default_share
         self.portfolio = portfolio
         self._notify = notify
         self._twelve = twelve
@@ -297,7 +303,8 @@ class MultiAssetEngine:
         if self._account_ready:
             return True
         try:
-            account = self._alpaca.get_account_snapshot().account_number
+            snapshot = self._alpaca.get_account_snapshot()
+            account = snapshot.account_number
             held = {p["symbol"]: p["quantity"] for p in self._alpaca.get_positions()}
         except (AlpacaConnectionError, ValueError) as exc:
             self._account_error = (
@@ -313,7 +320,52 @@ class MultiAssetEngine:
             self._notify(f"CAMBIO DE CUENTA\n\n{text}")
         self._reconcile(alerts)
         self._sync_positions(alerts)
+        if self.portfolio.data.get("share") is None:
+            try:
+                self.portfolio.allocate(
+                    self._default_share, self._default_share * snapshot.equity
+                )
+            except ValueError as exc:
+                alerts.append(f"No se pudo ajustar la parte de la cuenta: {exc}")
         return True
+
+    def set_share(self, share: float) -> None:
+        """Cambia qué parte de la cuenta de Alpaca usa este bot."""
+        if self._alpaca is None:
+            raise MultiAssetError("Sin cuenta de Alpaca no hay nada que repartir.")
+        if self.armed or self.analyzing:
+            raise MultiAssetError("Pausa el bot y espera a que termine el análisis.")
+        with self._cycle_lock:
+            if not self._ensure_account([]):
+                raise MultiAssetError(self._account_error)
+            try:
+                equity = self._alpaca.get_account_snapshot().equity
+                self.portfolio.allocate(share, share * equity)
+            except (AlpacaConnectionError, ValueError) as exc:
+                raise MultiAssetError(str(exc)) from exc
+
+    def reservation(self) -> Reservation:
+        """Lo que el bot de 5 minutos no debe tocar si comparte la cuenta."""
+        if not self._account_ready:
+            with self._cycle_lock:
+                if not self._ensure_account([]):
+                    raise AlpacaConnectionError(self._account_error)
+        book = self.portfolio
+        # Primero las órdenes: al ejecutarse pasan de aquí a las posiciones.
+        quantities = {
+            order["symbol"]: order["quantity"]
+            for order in list(book.pending.values()) if order["side"] == "buy"
+        }
+        on_alpaca = {
+            s: p for s, p in list(book.positions.items()) if p.get("on_alpaca")
+        }
+        quantities.update({s: p["quantity"] for s, p in on_alpaca.items()})
+        invested = sum(book.position_value(s, p) for s, p in on_alpaca.items())
+        # Hasta iniciarlo por primera vez no aparta dinero.
+        started = book.data["started_at"] is not None
+        return Reservation(
+            quantities, max(0.0, book.equity() - invested) if started else 0.0
+        )
 
     def _sync_positions(self, alerts: list[str]) -> None:
         """Registra como cerrado lo que ya no está en Alpaca."""
@@ -339,7 +391,7 @@ class MultiAssetEngine:
             alerts.append(f"No se pudo comparar la cartera con Alpaca: {exc}")
             return
         for symbol, quantity in missing.items():
-            price, reason = sales.get(symbol), "Se vendió fuera de Casper."
+            price, reason = sales.get(symbol), "Se vendió fuera del bot."
             if price is None:
                 price = ours[symbol]["last_price"]
                 reason = "Ya no está en Alpaca; resultado estimado con el último precio."
@@ -349,7 +401,7 @@ class MultiAssetEngine:
             self._notify_close(trade)
 
     def _sales_since(self, ours, missing, now) -> dict[str, float]:
-        """Precio medio de venta de cada activo desde que Casper lo compró."""
+        """Precio medio de venta de cada activo desde que este bot lo compró."""
         opened = {s: datetime.fromisoformat(ours[s]["opened_at"]) for s in missing}
         days = min(90, (now - min(opened.values())).days + 1)
         totals: dict[str, tuple[float, float]] = {}
@@ -626,8 +678,10 @@ class MultiAssetEngine:
             self._simulate_buy(item, quantity, levels)
             return None
         try:
-            held = {p["symbol"] for p in self._alpaca.get_positions()}
+            positions = self._alpaca.get_positions()
+            held = {p["symbol"] for p in positions}
             busy = {o["symbol"] for o in self._alpaca.get_open_orders()}
+            cash = self._alpaca.get_account_snapshot().cash
         except AlpacaConnectionError as exc:
             alerts.append(str(exc))
             return "Alpaca no respondió; no se envió la orden."
@@ -635,6 +689,18 @@ class MultiAssetEngine:
             # Otro bot ya opera este activo: una orden real mezclaría ambas posiciones.
             self._simulate_buy(item, quantity, levels)
             return None
+        # Sin apalancamiento: nunca más que el efectivo real de la cuenta. Lo
+        # recibido por los cortos de otro bot no es dinero libre.
+        cash -= self.portfolio.pending_notional() + sum(
+            abs(p["market_value"]) for p in positions if p["quantity"] < 0
+        )
+        affordable = cash / (item.price * (1 + asset.cost_rate))
+        if affordable < quantity:
+            quantity = round(
+                max(0, floor(affordable / asset.quantity_step)) * asset.quantity_step, 6
+            )
+        if quantity * item.price < MINIMUM_NOTIONAL:
+            return "La cuenta de Alpaca no tiene efectivo libre."
         self._submit(
             item.symbol, "buy", quantity, item.price, alerts,
             score=item.score, reason=item.reason, **levels,
@@ -671,7 +737,7 @@ class MultiAssetEngine:
         self._submit(symbol, "sell", quantity, price, alerts, reason=reason)
 
     def _submit(self, symbol, side, quantity, price, alerts, **extra) -> None:
-        order_id = f"ma-{uuid.uuid4().hex[:20]}"
+        order_id = f"{ORDER_PREFIX}{uuid.uuid4().hex[:20]}"
         self.portfolio.pending[order_id] = {
             "id": order_id, "symbol": symbol, "side": side, "quantity": quantity,
             "price": price, "submitted_at": self._now().isoformat(), **extra,
@@ -827,6 +893,7 @@ class MultiAssetEngine:
             "credits_used": self._twelve.credits_used_today(),
             "credits_limit": 800,
             "account": self.portfolio.data.get("account") if self._account_ready else None,
+            "share": self.portfolio.data.get("share") if self._account_ready else None,
             "account_ready": self._account_ready,
             "other_accounts": self._other_accounts,
             "last_error": self._account_error or self._last_error,

@@ -57,6 +57,7 @@ from app.database.session import create_database_engine
 from app.news.sentiment import analyze_news_article, deduplicate_articles
 from app.multiasset.engine import MultiAssetEngine, MultiAssetError
 from app.multiasset.portfolio import Portfolio
+from app.multiasset.shared_account import SharedAccountClient
 from app.multiasset.twelve_data import TwelveDataClient
 from app.ml.predictor import train_calibrated_walk_forward_model
 from app.strategies.candle_patterns import last_candle_direction
@@ -174,6 +175,9 @@ class TradingAccountConnectRequest(BaseModel):
 
 class ResetEmergencyStopRequest(BaseModel):
     confirmation: Literal["RESET_EMERGENCY_STOP"]
+
+class ShareRequest(BaseModel):
+    share_percent: float = Field(ge=5, le=100)
 
 class ReviewRequest(BaseModel):
     confirmation: Literal["REVIEWED"]
@@ -294,16 +298,32 @@ def get_user_client(request: Request) -> AlpacaPaperClient:
     return AlpacaPaperClient(context.settings)
 
 
+def own_client(settings: Settings) -> AlpacaPaperClient | SharedAccountClient:
+    """Cliente que no ve lo que el bot multiactivo tiene en la misma cuenta."""
+    client = AlpacaPaperClient(settings)
+    if settings.alpaca_api_key != Settings().alpaca_api_key:
+        return client
+    return SharedAccountClient(client, lambda: get_multiasset().reservation())
+
+
+def get_own_client(request: Request) -> AlpacaPaperClient | SharedAccountClient:
+    return own_client(get_user_trading_context(request).settings)
+
+
 def get_paper_bot(request: Request) -> PaperTradingBot:
     context = get_user_trading_context(request)
     with _paper_bots_lock:
         bot = _paper_bots.get(context.account_id)
         if bot is None:
-            client = AlpacaPaperClient(context.settings)
+            client = own_client(context.settings)
             bot = PaperTradingBot(
                 context.settings,
                 client,
                 trading_account_id=context.account_id,
+                reserved_symbols=(
+                    client.reserved_symbols
+                    if isinstance(client, SharedAccountClient) else tuple
+                ),
             )
             _paper_bots[context.account_id] = bot
     return bot
@@ -415,6 +435,10 @@ def notify_telegram(message: str) -> None:
     ).start()
 
 
+def notify_multiasset(message: str) -> None:
+    notify_telegram(f"Bot multiactivo | {message}")
+
+
 def get_multiasset() -> MultiAssetEngine:
     global _multiasset
     with _multiasset_lock:
@@ -432,16 +456,12 @@ def get_multiasset() -> MultiAssetEngine:
                 ),
                 AlpacaPaperClient(settings) if settings.has_credentials() else None,
                 notify=(
-                    notify_telegram if settings.has_telegram_credentials()
+                    notify_multiasset if settings.has_telegram_credentials()
                     else lambda message: None
                 ),
+                default_share=settings.multiasset_share,
             )
         return _multiasset
-
-
-def _uses_casper_account(settings: Settings) -> bool:
-    """Casper opera con la cuenta Paper de backend/.env."""
-    return settings.alpaca_api_key == Settings().alpaca_api_key
 
 
 def bot_http_error(exc: Exception) -> HTTPException:
@@ -465,12 +485,6 @@ def get_bot_status(request: Request) -> dict:
 
 @app.post("/api/bot/start")
 async def start_bot(request: Request, _data: StartBotRequest) -> dict:
-    if (
-        _multiasset is not None
-        and _multiasset.armed
-        and _uses_casper_account(get_user_trading_context(request).settings)
-    ):
-        raise HTTPException(409, "Pausa primero el motor multiactivo.")
     try:
         return await get_paper_bot(request).start()
     except (AlpacaConnectionError, PaperBotError, ValueError, SQLAlchemyError) as exc:
@@ -539,11 +553,6 @@ def get_multiasset_decisions() -> dict:
 
 @app.post("/api/multiasset/start")
 def start_multiasset(request: StartBotRequest) -> dict:
-    # Dos motores no operan a la vez en la misma cuenta Paper.
-    with _paper_bots_lock:
-        bots = list(_paper_bots.values())
-    if any(bot.armed and _uses_casper_account(bot.settings) for bot in bots):
-        raise HTTPException(409, "Pausa primero el bot de Alpaca.")
     engine = get_multiasset()
     try:
         engine.start()
@@ -555,6 +564,15 @@ def start_multiasset(request: StartBotRequest) -> dict:
 def pause_multiasset() -> dict:
     get_multiasset().pause()
     return get_multiasset().status()
+
+@app.post("/api/multiasset/share")
+def set_multiasset_share(data: ShareRequest) -> dict:
+    engine = get_multiasset()
+    try:
+        engine.set_share(data.share_percent / 100)
+    except MultiAssetError as exc:
+        raise HTTPException(409, str(exc)) from exc
+    return engine.status()
 
 @app.post("/api/multiasset/analyze")
 def analyze_multiasset() -> dict:
@@ -619,7 +637,8 @@ def get_trades(
     days: int = Query(default=30, ge=1, le=90),
 ) -> dict:
     try:
-        fills = interpret_fills(get_user_client(request).get_filled_orders(days))
+        client = get_own_client(request)
+        fills = interpret_fills(client.get_filled_orders(days))
         return {
             "trades": [
                 {
@@ -882,7 +901,7 @@ def run_crypto_backtest(
 @app.get("/api/positions")
 def get_positions(request: Request) -> dict:
     try:
-        client = get_user_client(request)
+        client = get_own_client(request)
         return {"positions": client.get_positions(), "trading_mode": "paper"}
     except (AlpacaConnectionError, ValueError) as exc:
         raise HTTPException(status_code=503, detail=str(exc)) from exc

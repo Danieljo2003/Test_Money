@@ -33,6 +33,7 @@ type Status = {
   key_rejected: boolean;
   alpaca_connected: boolean;
   account: string | null;
+  share: number | null;
   account_ready: boolean;
   other_accounts: { account: string | null; symbols: string[] }[];
   credits_used: number;
@@ -226,6 +227,53 @@ function AssetDetail({ item }: { item: Decision }) {
   );
 }
 
+function ShareForm({
+  share, disabled, onSave,
+}: {
+  share: number;
+  disabled: boolean;
+  onSave: (percent: number) => void;
+}) {
+  const saved = Math.round(share * 1000) / 10;
+  const [draft, setDraft] = useState<string | null>(null);
+  const value = Number(draft ?? saved);
+  const valid = value >= 5 && value <= 100;
+  return (
+    <form
+      className="share-form"
+      onSubmit={(event) => {
+        event.preventDefault();
+        onSave(value);
+        setDraft(null);
+      }}
+    >
+      <label htmlFor="share">Parte de la cuenta para este bot</label>
+      <div>
+        <input
+          id="share"
+          type="number"
+          min={5}
+          max={100}
+          step={0.5}
+          required
+          disabled={disabled}
+          value={draft ?? saved}
+          onChange={(event) => setDraft(event.target.value)}
+        />
+        <span>%</span>
+        <button className="secondary-button" disabled={disabled || !valid || value === saved}>
+          Guardar
+        </button>
+      </div>
+      <small>
+        {disabled
+          ? "Pausa este bot para cambiarla."
+          : "Entre 5% y 100%. Se calcula sobre el valor actual de la cuenta; el bot de 5 minutos usa el resto."}
+      </small>
+    </form>
+  );
+}
+
 function signed(value: number) {
   // Evita mostrar «-$0.00» por redondeo.
   const cents = Math.round(value * 100) / 100 || 0;
@@ -241,8 +289,8 @@ function MoneySummary({ status }: { status: Status }) {
       <h2>Mi dinero</h2>
       <span className="eyebrow">
         {status.account
-          ? `Dinero simulado de Casper en la cuenta de Alpaca ${status.account}`
-          : "Dinero simulado de Casper"}
+          ? `Dinero simulado de este bot en la cuenta de Alpaca ${status.account}`
+          : "Dinero simulado de este bot"}
       </span>
       <dl className="money-figures">
         <div>
@@ -329,7 +377,7 @@ export function MultiAssetPanel() {
   if (!status) {
     return (
       <section className="panel" id="multiactivo">
-        <h2>Motor multiactivo</h2>
+        <h2>Bot multiactivo</h2>
         <div className="empty-state" role={error ? "alert" : "status"}>
           {error || "Cargando la cartera simulada…"}
         </div>
@@ -354,7 +402,7 @@ export function MultiAssetPanel() {
       {status.other_accounts.map(({ account, symbols }) => (
         <div className="notice warning" role="status" key={account ?? "anterior"}>
           {account ? `La cuenta de Alpaca ${account}` : "La cuenta de Alpaca anterior"} quedó con
-          posiciones registradas: {symbols.join(", ")}. Casper no las vigila mientras esté conectada otra cuenta.
+          posiciones registradas: {symbols.join(", ")}. Este bot no las vigila mientras esté conectada otra cuenta.
         </div>
       ))}
 
@@ -362,7 +410,7 @@ export function MultiAssetPanel() {
         <article className="panel">
           <div className="panel-heading">
             <div>
-              <h2>Motor multiactivo</h2>
+              <h2>Bot multiactivo</h2>
               <span className="eyebrow">
                 {status.last_cycle
                   ? `Último análisis: ${new Date(status.last_cycle).toLocaleString("es")}`
@@ -387,7 +435,7 @@ export function MultiAssetPanel() {
                   disabled={busy || !dataReady || portfolio.halted}
                   onClick={() => {
                     if (window.confirm(
-                      "¿Iniciar el motor multiactivo? Enviará órdenes a Alpaca Paper para acciones, ETF y cripto, y simulará divisas y oro. No usa dinero real.",
+                      "¿Iniciar el bot multiactivo? Enviará órdenes a Alpaca Paper para acciones, ETF y cripto, y simulará divisas y oro. No usa dinero real.",
                     )) void act("start", { confirmation: "START_PAPER" });
                   }}
                 >
@@ -434,6 +482,13 @@ export function MultiAssetPanel() {
               <Bar value={portfolio.cash / portfolio.equity} mark={0.2} />
             </div>
           </div>
+          {status.share !== null && (
+            <ShareForm
+              share={status.share}
+              disabled={busy || status.armed || status.analyzing}
+              onSave={(percent) => void act("share", { share_percent: percent })}
+            />
+          )}
           {status.guarding && !status.armed && (
             <p style={{ marginTop: 16 }}>No compra, pero sigue vigilando los stops y objetivos abiertos.</p>
           )}
