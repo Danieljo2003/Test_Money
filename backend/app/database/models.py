@@ -256,6 +256,11 @@ class BotControl(Base):
     emergency_stop: Mapped[bool] = mapped_column(Boolean, default=False)
     aggression_level: Mapped[int] = mapped_column(Integer, default=5, server_default="5")
     mode: Mapped[str] = mapped_column(String(24), default="trend", server_default="trend")
+    position_control_mode: Mapped[str] = mapped_column(
+        String(24),
+        default="normal",
+        server_default="normal",
+    )
     week_start_date: Mapped[date | None] = mapped_column(Date)
     week_start_equity: Mapped[Decimal | None] = mapped_column(Numeric(24, 8))
     high_watermark: Mapped[Decimal | None] = mapped_column(Numeric(24, 8))

@@ -105,6 +105,16 @@ function Dashboard({ accountNumber }: { accountNumber?: string | null }) {
       ),
     [bot.data],
   );
+  const targets = useMemo(
+    () =>
+      new Map(
+        bot.data?.managed_positions.map((item) => [
+          item.symbol,
+          item.take_profit,
+        ]),
+      ),
+    [bot.data],
+  );
 
   const symbol =
     chosenSymbol || held?.find((item) => scanBySymbol.has(item.symbol))?.symbol || "SPY";
@@ -201,6 +211,8 @@ function Dashboard({ accountNumber }: { accountNumber?: string | null }) {
         <Watchlist
           mode={mode}
           entries={scan.data?.symbols}
+          screenedCount={scan.data?.screened_count}
+          universeCount={scan.data?.universe_count}
           heldSymbols={heldSymbols}
           selected={symbol}
           onSelect={setChosenSymbol}
@@ -214,6 +226,7 @@ function Dashboard({ accountNumber }: { accountNumber?: string | null }) {
           mode={mode}
           positions={held ?? null}
           stops={stops}
+          targets={targets}
           scan={scanBySymbol}
           armed={bot.data?.armed ?? false}
           marketOpen={scan.data?.market.is_open ?? true}

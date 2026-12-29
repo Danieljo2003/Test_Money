@@ -5,6 +5,8 @@ import { money, percent, signedPercent, tone } from "@/lib/format";
 
 const HINTS: Record<Mode, string> = {
   trend: "Compra al pasar el borde derecho, vende al pasar el izquierdo.",
+  test1: "Mismas compras de Tendencia; objetivo +1% y stop -1%.",
+  test2: "Mismas compras de Tendencia; stop -1% y trailing tras +1%.",
   long_short:
     "Apuesta a que sube al pasar el borde derecho y a que baja al pasar el izquierdo.",
   candles: "Qué patrón formó la última vela de 5 minutos de cada acción.",
@@ -23,6 +25,8 @@ function describeImpulse(entry: ScanEntry, held: boolean) {
 }
 
 export function describe(entry: ScanEntry, held: boolean, mode: Mode) {
+  if (held && mode === "test1") return "Test 1 · salida en +1% / -1%";
+  if (held && mode === "test2") return "Test 2 · stop dinámico tras +1%";
   if (mode === "candles" || mode === "protected") {
     if (held) return "Operación abierta";
     if (entry.direction === "long") return `Señal al alza: ${entry.reason}`;
@@ -68,10 +72,14 @@ function RangeTrack({
       {showEnds && (
         <span className="range-ends">
           <span>
-            {mode === "trend" ? "Venta" : "Baja"} {money(entry.exit_level)}
+            {mode === "trend" || mode === "test1" || mode === "test2"
+              ? "Venta"
+              : "Baja"} {money(entry.exit_level)}
           </span>
           <span>
-            {mode === "trend" ? "Compra" : "Sube"} {money(entry.entry_level)}
+            {mode === "trend" || mode === "test1" || mode === "test2"
+              ? "Compra"
+              : "Sube"} {money(entry.entry_level)}
           </span>
         </span>
       )}
@@ -82,6 +90,8 @@ function RangeTrack({
 export function Watchlist({
   mode,
   entries,
+  screenedCount,
+  universeCount,
   heldSymbols,
   selected,
   onSelect,
@@ -89,6 +99,8 @@ export function Watchlist({
 }: {
   mode: Mode;
   entries: ScanEntry[] | undefined;
+  screenedCount: number | undefined;
+  universeCount: number | undefined;
   heldSymbols: Set<string>;
   selected: string;
   onSelect: (symbol: string) => void;
@@ -100,9 +112,14 @@ export function Watchlist({
         <div>
           <h2>Qué vigila el bot</h2>
           <p className="muted">{HINTS[mode]}</p>
+          {screenedCount !== undefined && universeCount !== undefined && (
+            <p className="muted">
+              Analiza {screenedCount} candidatos por liquidez de {universeCount} activos negociables en Alpaca.
+            </p>
+          )}
         </div>
       </div>
-      {!entries && <p className="empty">{error || "Analizando las 9 acciones…"}</p>}
+      {!entries && <p className="empty">{error || "Analizando activos negociables de Alpaca…"}</p>}
       <ul>
         {entries?.map((entry) => {
           const change =
@@ -111,7 +128,11 @@ export function Watchlist({
               : null;
           const held = heldSymbols.has(entry.symbol);
           const signal =
-            (held && mode === "trend" && entry.direction === "exit") || (!held && (entry.direction === "long" || entry.direction === "short"));
+            (held &&
+              (mode === "trend" || mode === "test1" || mode === "test2") &&
+              entry.direction === "exit") ||
+            (!held &&
+              (entry.direction === "long" || entry.direction === "short"));
           return (
             <li key={entry.symbol}>
               <button

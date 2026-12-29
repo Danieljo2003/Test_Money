@@ -8,8 +8,16 @@ from alpaca.common.exceptions import APIError
 from alpaca.data.enums import Adjustment, CryptoFeed, DataFeed
 from alpaca.data.historical import CryptoHistoricalDataClient, NewsClient
 from alpaca.data.historical import StockHistoricalDataClient
-from alpaca.data.requests import CryptoBarsRequest, CryptoLatestTradeRequest
-from alpaca.data.requests import StockBarsRequest, StockLatestTradeRequest
+from alpaca.data.requests import (
+    CryptoBarsRequest,
+    CryptoLatestTradeRequest,
+    CryptoSnapshotRequest,
+)
+from alpaca.data.requests import (
+    StockBarsRequest,
+    StockLatestTradeRequest,
+    StockSnapshotRequest,
+)
 from alpaca.data.requests import NewsRequest
 from alpaca.data.timeframe import TimeFrame, TimeFrameUnit
 from alpaca.trading.client import TradingClient
@@ -87,6 +95,8 @@ DEFAULT_CRYPTO_PRICE_INCREMENT = 0.01
 _CRYPTO_SYMBOL_ALIASES = {
     symbol.replace("/", ""): symbol for symbol in CRYPTO_SCANNER_SYMBOLS
 }
+_CRYPTO_QUOTES = ("USDT", "USDC", "USD", "BTC", "ETH", "EUR")
+ASSET_CATALOG_CACHE_SECONDS = 60 * 60
 TIMEFRAMES = {
     "5Min": TimeFrame(5, TimeFrameUnit.Minute),
     "15Min": TimeFrame(15, TimeFrameUnit.Minute),
@@ -103,7 +113,14 @@ CRYPTO_TIMEFRAMES = {
 
 def normalize_symbol(symbol: str) -> str:
     """Unifica los pares cripto: Alpaca lista las posiciones como BTCUSD."""
-    return _CRYPTO_SYMBOL_ALIASES.get(symbol, symbol)
+    normalized = symbol.strip().upper()
+    if normalized in _CRYPTO_SYMBOL_ALIASES:
+        return _CRYPTO_SYMBOL_ALIASES[normalized]
+    if "/" not in normalized:
+        for quote in _CRYPTO_QUOTES:
+            if normalized.endswith(quote) and len(normalized) > len(quote):
+                return f"{normalized[:-len(quote)]}/{quote}"
+    return normalized
 
 
 class AlpacaPaperClient:
@@ -138,6 +155,57 @@ class AlpacaPaperClient:
             api_key=settings.alpaca_api_key,
             secret_key=settings.alpaca_secret_key,
         )
+        self._equity_assets: list[dict[str, Any]] | None = None
+        self._crypto_assets: list[dict[str, Any]] | None = None
+        self._equity_assets_loaded_at: datetime | None = None
+        self._crypto_assets_loaded_at: datetime | None = None
+        self._equity_symbols = set(INITIAL_SYMBOLS)
+        self._crypto_symbols = set(CRYPTO_SCANNER_SYMBOLS)
+
+    def _ensure_equity_symbol(self, symbol: str) -> str:
+        normalized = symbol.strip().upper()
+        if (
+            normalized not in self._equity_symbols
+            or self._asset_catalog_expired(self._equity_assets_loaded_at)
+        ):
+            self.get_initial_assets()
+        if normalized not in self._equity_symbols:
+            raise ValueError(
+                f"Símbolo no negociable en Alpaca Paper: {normalized or '(vacío)'}"
+            )
+        return normalized
+
+    def _ensure_crypto_symbol(self, symbol: str) -> str:
+        normalized = normalize_symbol(symbol)
+        if (
+            normalized not in self._crypto_symbols
+            or self._asset_catalog_expired(self._crypto_assets_loaded_at)
+        ):
+            self.get_crypto_assets()
+        if normalized not in self._crypto_symbols:
+            raise ValueError(
+                f"Par cripto no negociable en Alpaca Paper: {normalized or '(vacío)'}"
+            )
+        return normalized
+
+    @staticmethod
+    def _asset_catalog_expired(loaded_at: datetime | None) -> bool:
+        return loaded_at is None or (
+            datetime.now(timezone.utc) - loaded_at
+        ).total_seconds() >= ASSET_CATALOG_CACHE_SECONDS
+
+    @staticmethod
+    def _snapshot_dollar_volume(snapshot: Any) -> tuple[float, float] | None:
+        bar = getattr(snapshot, "previous_daily_bar", None) or getattr(
+            snapshot, "daily_bar", None
+        )
+        if bar is None:
+            return None
+        price = float(getattr(bar, "close", 0) or 0)
+        volume = float(getattr(bar, "volume", 0) or 0)
+        if not isfinite(price) or not isfinite(volume) or price <= 0 or volume <= 0:
+            return None
+        return price, price * volume
 
     def verify_paper_environment(self) -> None:
         if (
@@ -189,9 +257,7 @@ class AlpacaPaperClient:
 
     def get_latest_trade(self, symbol: str) -> dict[str, Any]:
         self.verify_paper_environment()
-        normalized_symbol = symbol.strip().upper()
-        if normalized_symbol not in INITIAL_SYMBOLS:
-            raise ValueError(f"Símbolo no permitido: {normalized_symbol or '(vacío)'}")
+        normalized_symbol = self._ensure_equity_symbol(symbol)
         request = StockLatestTradeRequest(
             symbol_or_symbols=normalized_symbol,
             feed=DataFeed.IEX,
@@ -235,6 +301,11 @@ class AlpacaPaperClient:
                 "client_order_id": str(order.client_order_id),
                 "symbol": normalize_symbol(str(order.symbol)),
                 "status": str(getattr(order.status, "value", order.status)),
+                "stop_price": (
+                    float(order.stop_price)
+                    if getattr(order, "stop_price", None) is not None
+                    else None
+                ),
             }
             for order in orders
         ]
@@ -336,8 +407,7 @@ class AlpacaPaperClient:
         self.verify_paper_environment()
         normalized_symbol = symbol.strip().upper()
         normalized_side = side.strip().lower()
-        if normalized_symbol not in INITIAL_SYMBOLS:
-            raise ValueError(f"Símbolo no permitido: {normalized_symbol or '(vacío)'}")
+        normalized_symbol = self._ensure_equity_symbol(normalized_symbol)
         if normalized_side not in {"long", "short"}:
             raise ValueError("side debe ser long o short")
         if quantity < 1:
@@ -391,11 +461,11 @@ class AlpacaPaperClient:
         self.verify_paper_environment()
         normalized_symbol = symbol.strip().upper()
         normalized_side = side.strip().lower()
-        allowed_symbols = (
-            CRYPTO_SCANNER_SYMBOLS if crypto else INITIAL_SYMBOLS
+        normalized_symbol = (
+            self._ensure_crypto_symbol(normalized_symbol)
+            if crypto
+            else self._ensure_equity_symbol(normalized_symbol)
         )
-        if normalized_symbol not in allowed_symbols:
-            raise ValueError(f"Símbolo no permitido: {normalized_symbol or '(vacío)'}")
         if normalized_side not in {"buy", "sell"}:
             raise ValueError("side debe ser buy o sell")
         if not isfinite(quantity) or quantity <= 0:
@@ -442,8 +512,7 @@ class AlpacaPaperClient:
         """Deja en Alpaca un stop de venta que sigue activo sin el backend."""
         self.verify_paper_environment()
         normalized_symbol = symbol.strip().upper()
-        if normalized_symbol not in CRYPTO_SCANNER_SYMBOLS:
-            raise ValueError(f"Símbolo no permitido: {normalized_symbol or '(vacío)'}")
+        normalized_symbol = self._ensure_crypto_symbol(normalized_symbol)
         if not isfinite(quantity) or quantity <= 0:
             raise ValueError("quantity debe ser un número positivo")
         if not 0 < limit_price <= stop_price:
@@ -491,8 +560,7 @@ class AlpacaPaperClient:
         """Deja en Alpaca un stop de venta de acciones que no vence al cierre."""
         self.verify_paper_environment()
         normalized_symbol = symbol.strip().upper()
-        if normalized_symbol not in INITIAL_SYMBOLS:
-            raise ValueError(f"Símbolo no permitido: {normalized_symbol or '(vacío)'}")
+        normalized_symbol = self._ensure_equity_symbol(normalized_symbol)
         if quantity < 1:
             raise ValueError("quantity debe ser al menos 1")
         if stop_price <= 0:
@@ -611,10 +679,7 @@ class AlpacaPaperClient:
     ) -> dict[str, Any]:
         self.verify_paper_environment()
         normalized_symbol = symbol.strip().upper()
-        if normalized_symbol not in INITIAL_SYMBOLS:
-            raise ValueError(
-                f"Símbolo no permitido en esta fase: {normalized_symbol or '(vacío)'}"
-            )
+        normalized_symbol = self._ensure_equity_symbol(normalized_symbol)
         if timeframe not in TIMEFRAMES:
             raise ValueError(
                 f"Temporalidad no permitida; opciones: {', '.join(TIMEFRAMES)}"
@@ -668,10 +733,7 @@ class AlpacaPaperClient:
     def get_news(self, symbol: str, days: int = 7) -> list[dict[str, Any]]:
         self.verify_paper_environment()
         normalized_symbol = symbol.strip().upper()
-        if normalized_symbol not in INITIAL_SYMBOLS:
-            raise ValueError(
-                f"Símbolo no permitido en esta fase: {normalized_symbol or '(vacío)'}"
-            )
+        normalized_symbol = self._ensure_equity_symbol(normalized_symbol)
         if not 1 <= days <= 30:
             raise ValueError("days debe estar entre 1 y 30")
         end = datetime.now(timezone.utc)
@@ -708,15 +770,21 @@ class AlpacaPaperClient:
 
     def get_initial_assets(self) -> list[dict[str, Any]]:
         self.verify_paper_environment()
+        if not self._asset_catalog_expired(self._equity_assets_loaded_at):
+            assert self._equity_assets is not None
+            return list(self._equity_assets)
         try:
-            request = GetAssetsRequest(status=AssetStatus.ACTIVE)
+            request = GetAssetsRequest(
+                status=AssetStatus.ACTIVE,
+                asset_class=AssetClass.US_EQUITY,
+            )
             assets = self._client.get_all_assets(request)
         except Exception as exc:
             raise AlpacaConnectionError(
                 f"No fue posible consultar activos: {exc}"
             ) from exc
 
-        return [
+        result = [
             {
                 "symbol": asset.symbol,
                 "name": asset.name,
@@ -725,11 +793,56 @@ class AlpacaPaperClient:
                 "shortable": bool(asset.shortable and asset.easy_to_borrow),
             }
             for asset in assets
-            if asset.symbol in INITIAL_SYMBOLS and asset.tradable
+            if asset.tradable and asset.symbol
+        ]
+        self._equity_assets = sorted(result, key=lambda item: item["symbol"])
+        self._equity_assets_loaded_at = datetime.now(timezone.utc)
+        self._equity_symbols = {
+            item["symbol"] for item in self._equity_assets
+        }
+        return list(self._equity_assets)
+
+    def get_liquid_equity_assets(self, limit: int = 100) -> list[dict[str, Any]]:
+        """Rank active Alpaca equities/ETFs by previous-session dollar volume."""
+        if not 1 <= limit <= 1000:
+            raise ValueError("limit debe estar entre 1 y 1000")
+        assets = self.get_initial_assets()
+        ranked: list[tuple[float, str, dict[str, Any]]] = []
+        for offset in range(0, len(assets), 100):
+            batch = assets[offset : offset + 100]
+            try:
+                snapshots = self._data_client.get_stock_snapshot(
+                    StockSnapshotRequest(
+                        symbol_or_symbols=[item["symbol"] for item in batch],
+                        feed=DataFeed.IEX,
+                    )
+                )
+            except Exception as exc:
+                raise AlpacaConnectionError(
+                    f"No fue posible evaluar la liquidez de acciones: {type(exc).__name__}"
+                ) from exc
+            for asset in batch:
+                snapshot = snapshots.get(asset["symbol"])
+                if snapshot is None:
+                    continue
+                liquidity = self._snapshot_dollar_volume(snapshot)
+                if liquidity is None:
+                    continue
+                price, dollar_volume = liquidity
+                if price < 5:
+                    continue
+                ranked.append((dollar_volume, asset["symbol"], asset))
+        ranked.sort(key=lambda item: (-item[0], item[1]))
+        return [
+            {**asset, "previous_day_dollar_volume": dollar_volume}
+            for dollar_volume, _, asset in ranked[:limit]
         ]
 
     def get_crypto_assets(self) -> list[dict[str, Any]]:
         self.verify_paper_environment()
+        if not self._asset_catalog_expired(self._crypto_assets_loaded_at):
+            assert self._crypto_assets is not None
+            return list(self._crypto_assets)
         try:
             request = GetAssetsRequest(
                 status=AssetStatus.ACTIVE,
@@ -744,13 +857,10 @@ class AlpacaPaperClient:
         by_symbol = {
             asset.symbol: asset
             for asset in assets
-            if asset.symbol in CRYPTO_SCANNER_SYMBOLS and asset.tradable
+            if asset.tradable and asset.symbol
         }
         result = []
-        for symbol in CRYPTO_SCANNER_SYMBOLS:
-            asset = by_symbol.get(symbol)
-            if asset is None:
-                continue
+        for symbol, asset in sorted(by_symbol.items()):
             try:
                 increment = float(asset.min_trade_increment)
                 minimum_order_size = float(asset.min_order_size)
@@ -776,7 +886,44 @@ class AlpacaPaperClient:
                     "price_increment": price_increment,
                 }
             )
-        return result
+        self._crypto_assets = result
+        self._crypto_assets_loaded_at = datetime.now(timezone.utc)
+        self._crypto_symbols = {item["symbol"] for item in result}
+        return list(result)
+
+    def get_liquid_crypto_assets(self, limit: int = 100) -> list[dict[str, Any]]:
+        """Rank active Alpaca spot pairs by previous-session dollar volume."""
+        if not 1 <= limit <= 1000:
+            raise ValueError("limit debe estar entre 1 y 1000")
+        assets = self.get_crypto_assets()
+        ranked: list[tuple[float, str, dict[str, Any]]] = []
+        for offset in range(0, len(assets), 100):
+            batch = assets[offset : offset + 100]
+            try:
+                snapshots = self._crypto_data_client.get_crypto_snapshot(
+                    CryptoSnapshotRequest(
+                        symbol_or_symbols=[item["symbol"] for item in batch]
+                    ),
+                    feed=CryptoFeed.US,
+                )
+            except Exception as exc:
+                raise AlpacaConnectionError(
+                    f"No fue posible evaluar la liquidez de cripto: {type(exc).__name__}"
+                ) from exc
+            for asset in batch:
+                snapshot = snapshots.get(asset["symbol"])
+                if snapshot is None:
+                    continue
+                liquidity = self._snapshot_dollar_volume(snapshot)
+                if liquidity is None:
+                    continue
+                _, dollar_volume = liquidity
+                ranked.append((dollar_volume, asset["symbol"], asset))
+        ranked.sort(key=lambda item: (-item[0], item[1]))
+        return [
+            {**asset, "previous_day_dollar_volume": dollar_volume}
+            for dollar_volume, _, asset in ranked[:limit]
+        ]
 
     def get_crypto_historical_bars(
         self,
@@ -786,10 +933,7 @@ class AlpacaPaperClient:
     ) -> dict[str, Any]:
         self.verify_paper_environment()
         normalized_symbol = symbol.strip().upper()
-        if normalized_symbol not in CRYPTO_SCANNER_SYMBOLS:
-            raise ValueError(
-                f"Par cripto no permitido: {normalized_symbol or '(vacío)'}"
-            )
+        normalized_symbol = self._ensure_crypto_symbol(normalized_symbol)
         if timeframe not in CRYPTO_TIMEFRAMES:
             raise ValueError(
                 "Temporalidad cripto no permitida; opciones: "
@@ -850,10 +994,7 @@ class AlpacaPaperClient:
     def get_crypto_latest_trade(self, symbol: str) -> dict[str, Any]:
         self.verify_paper_environment()
         normalized_symbol = symbol.strip().upper()
-        if normalized_symbol not in CRYPTO_SCANNER_SYMBOLS:
-            raise ValueError(
-                f"Par cripto no permitido: {normalized_symbol or '(vacío)'}"
-            )
+        normalized_symbol = self._ensure_crypto_symbol(normalized_symbol)
         request = CryptoLatestTradeRequest(
             symbol_or_symbols=normalized_symbol,
         )

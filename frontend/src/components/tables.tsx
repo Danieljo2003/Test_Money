@@ -26,6 +26,7 @@ export function Positions({
   mode,
   positions,
   stops,
+  targets,
   scan,
   armed,
   marketOpen,
@@ -36,6 +37,7 @@ export function Positions({
   mode: Mode;
   positions: Position[] | null;
   stops: Map<string, number | null>;
+  targets: Map<string, number | null>;
   scan: Map<string, ScanEntry>;
   armed: boolean;
   marketOpen: boolean;
@@ -124,6 +126,7 @@ export function Positions({
                 <th className="right">Abierta</th>
                 <th className="right">Entrada</th>
                 {mode === "trend" && <th className="right">Vende bajo</th>}
+                {mode === "test1" && <th className="right">Objetivo +1%</th>}
                 <th className="right">Stop</th>
                 <th aria-label="Cerrar" />
               </tr>
@@ -166,6 +169,14 @@ export function Positions({
                     <td className="right">{money(position.average_entry_price)}</td>
                     {mode === "trend" && (
                       <td className="right">{exitLevel ? money(exitLevel) : "—"}</td>
+                    )}
+                    {mode === "test1" && (
+                      <td className="right">
+                        {money(
+                          targets.get(position.symbol) ??
+                            position.average_entry_price * 1.01,
+                        )}
+                      </td>
                     )}
                     <td className="right">{stop ? money(stop) : "—"}</td>
                     <td className="right">

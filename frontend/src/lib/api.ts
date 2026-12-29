@@ -6,7 +6,14 @@ import { authClient } from "@/lib/auth/client";
 const apiBase =
   process.env.NEXT_PUBLIC_API_BASE_URL ?? "http://127.0.0.1:8000";
 
-export type Mode = "trend" | "long_short" | "candles" | "protected";
+export type Mode =
+  | "trend"
+  | "test1"
+  | "test2"
+  | "long_short"
+  | "candles"
+  | "protected";
+export type PositionControlMode = "normal" | "thirty" | "autonomous";
 export type Protection = {
   max_loss: number;
   protect_from: number;
@@ -48,6 +55,8 @@ export type ScanEntry = {
 export type Scan = {
   generated_at: string;
   market: { is_open: boolean; next_open: string; next_close: string };
+  universe_count: number;
+  screened_count: number;
   symbols: ScanEntry[];
 };
 export type Trade = {
@@ -72,6 +81,7 @@ export type ActivityEvent = {
 };
 export type BotStatus = {
   mode: Mode;
+  position_control_mode: PositionControlMode;
   protection: Protection;
   armed: boolean;
   emergency_stop: boolean;
@@ -79,9 +89,17 @@ export type BotStatus = {
   crypto_trading_enabled: boolean;
   equity_entries_enabled: boolean;
   equity_breakout_enabled: boolean;
+  equity_universe_count: number;
+  crypto_universe_count: number;
+  symbols: string[];
+  crypto_symbols: string[];
   max_open_positions: number;
   max_asset_exposure: number;
-  managed_positions: { symbol: string; stop_loss: number | null }[];
+  managed_positions: {
+    symbol: string;
+    stop_loss: number | null;
+    take_profit: number | null;
+  }[];
   last_cycle: string | null;
   last_decision: string;
   last_error: string | null;

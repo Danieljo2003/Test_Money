@@ -36,8 +36,6 @@ from app.backtesting.crypto_engine import (
 )
 from app.analysis.indicators import calculate_indicators
 from app.brokers.alpaca.client import (
-    CRYPTO_SCANNER_SYMBOLS,
-    INITIAL_SYMBOLS,
     AlpacaConnectionError,
     AlpacaPaperClient,
 )
@@ -80,8 +78,9 @@ _paper_bots: dict[int, PaperTradingBot] = {}
 _paper_bots_lock = threading.Lock()
 _database_engine: Engine | None = None
 _database_engine_lock = threading.Lock()
-# El escaneo hace 18 consultas; así varias pestañas no agotan el cupo de Alpaca.
-SCAN_CACHE_SECONDS = 45
+# Reutiliza el ranking y señales entre pestañas para no agotar la cuota de Alpaca.
+SCAN_CACHE_SECONDS = 300
+UNIVERSE_CANDIDATE_LIMIT = 100
 _scan_lock = threading.Lock()
 _scan_cache: dict | None = None
 app.add_middleware(
@@ -154,10 +153,22 @@ class ResetEmergencyStopRequest(BaseModel):
 class AggressionLevelRequest(BaseModel):
     aggression_level: int = Field(ge=1, le=6)
 
-TradingMode = Literal["trend", "long_short", "candles", "protected"]
+TradingMode = Literal[
+    "trend",
+    "test1",
+    "test2",
+    "long_short",
+    "candles",
+    "protected",
+]
 
 class ModeRequest(BaseModel):
     mode: TradingMode
+
+PositionControlMode = Literal["normal", "thirty", "autonomous"]
+
+class PositionControlRequest(BaseModel):
+    mode: PositionControlMode
 
 class ProtectionRequest(BaseModel):
     max_loss: float = Field(ge=20, le=1000)
@@ -450,6 +461,13 @@ async def set_bot_mode(request: Request, data: ModeRequest) -> dict:
     except (AlpacaConnectionError, PaperBotError, ValueError, SQLAlchemyError) as exc:
         raise bot_http_error(exc) from exc
 
+@app.post("/api/bot/position-control")
+async def set_position_control(request: Request, data: PositionControlRequest) -> dict:
+    try:
+        return await get_paper_bot(request).set_position_control_mode(data.mode)
+    except (AlpacaConnectionError, PaperBotError, ValueError, SQLAlchemyError) as exc:
+        raise bot_http_error(exc) from exc
+
 @app.post("/api/bot/protection")
 async def set_bot_protection(request: Request, data: ProtectionRequest) -> dict:
     try:
@@ -584,11 +602,14 @@ def scan_five_minute_market(
                 or _scan_cache["account_id"] != context.account_id
                 or (now - _scan_cache["at"]).total_seconds() > SCAN_CACHE_SECONDS
             ):
-                with ThreadPoolExecutor(max_workers=3) as pool:
+                with ThreadPoolExecutor(max_workers=10) as pool:
+                    candidates = client.get_liquid_equity_assets(
+                        limit=UNIVERSE_CANDIDATE_LIMIT
+                    )
                     symbols = list(
                         pool.map(
                             lambda symbol: _scan_symbol(client, symbol, now, mode),
-                            sorted(INITIAL_SYMBOLS),
+                            [item["symbol"] for item in candidates],
                         )
                     )
                 if mode in INTRADAY_STRATEGIES and INTRADAY_STRATEGIES[mode].follows_nasdaq:
@@ -600,6 +621,8 @@ def scan_five_minute_market(
                     "payload": {
                         "generated_at": now.isoformat(),
                         "market": client.get_market_clock(),
+                        "universe_count": len(client.get_initial_assets()),
+                        "screened_count": len(candidates),
                         "symbols": symbols,
                     },
                 }
@@ -624,21 +647,15 @@ def scan_crypto_market(request: Request) -> dict:
     timeframe = CRYPTO_TIMEFRAME
     try:
         client = get_user_client(request)
-        assets = {asset["symbol"]: asset for asset in client.get_crypto_assets()}
+        all_assets = client.get_crypto_assets()
+        assets = {
+            asset["symbol"]: asset
+            for asset in client.get_liquid_crypto_assets(
+                limit=UNIVERSE_CANDIDATE_LIMIT
+            )
+        }
         now = datetime.now(timezone.utc)
-        results = []
-        for symbol in CRYPTO_SCANNER_SYMBOLS:
-            if symbol not in assets:
-                results.append(
-                    {
-                        "symbol": symbol,
-                        "timeframe": timeframe,
-                        "direction": "none",
-                        "reason": "El par no está activo y negociable en Alpaca Paper.",
-                        "failed_conditions": ["asset_not_tradable"],
-                    }
-                )
-                continue
+        def scan_symbol(symbol: str) -> dict:
             market_data = client.get_crypto_historical_bars(
                 symbol,
                 timeframe="1Hour",
@@ -646,54 +663,51 @@ def scan_crypto_market(request: Request) -> dict:
             )
             bars = completed_four_hour_bars(market_data["bars"], now)
             if not bars:
-                results.append(
-                    {
-                        "symbol": symbol,
-                        "timeframe": timeframe,
-                        "direction": "none",
-                        "reason": "No hay velas de 4 horas completas disponibles.",
-                        "failed_conditions": ["no_completed_bars"],
-                    }
-                )
-                continue
+                return {
+                    "symbol": symbol,
+                    "timeframe": timeframe,
+                    "direction": "none",
+                    "reason": "No hay velas de 4 horas completas disponibles.",
+                    "failed_conditions": ["no_completed_bars"],
+                }
             last_bar_time = datetime.fromisoformat(
                 bars[-1]["timestamp"].replace("Z", "+00:00")
             )
             closed_at = last_bar_time + timedelta(hours=4)
             if (now - closed_at).total_seconds() > 6 * 60 * 60:
-                results.append(
-                    {
-                        "symbol": symbol,
-                        "timeframe": timeframe,
-                        "direction": "none",
-                        "reason": "La última vela de 4 horas cerrada está desactualizada.",
-                        "failed_conditions": ["stale_bar"],
-                        "last_bar_at": last_bar_time.isoformat(),
-                        "last_close": bars[-1]["close"],
-                        "bar_count": len(bars),
-                    }
-                )
-                continue
-            signal = generate_crypto_trend_signal(bars)
-            results.append(
-                {
+                return {
                     "symbol": symbol,
                     "timeframe": timeframe,
-                    "feed": market_data["feed"],
-                    "bar_count": len(bars),
+                    "direction": "none",
+                    "reason": "La última vela de 4 horas cerrada está desactualizada.",
+                    "failed_conditions": ["stale_bar"],
                     "last_bar_at": last_bar_time.isoformat(),
                     "last_close": bars[-1]["close"],
-                    "direction": signal["direction"],
-                    "reason": signal["reason"],
-                    "passed_conditions": signal.get("passed_conditions", []),
-                    "failed_conditions": signal.get("failed_conditions", []),
+                    "bar_count": len(bars),
                 }
-            )
+            signal = generate_crypto_trend_signal(bars)
+            return {
+                "symbol": symbol,
+                "timeframe": timeframe,
+                "feed": market_data["feed"],
+                "bar_count": len(bars),
+                "last_bar_at": last_bar_time.isoformat(),
+                "last_close": bars[-1]["close"],
+                "direction": signal["direction"],
+                "reason": signal["reason"],
+                "passed_conditions": signal.get("passed_conditions", []),
+                "failed_conditions": signal.get("failed_conditions", []),
+            }
+
+        with ThreadPoolExecutor(max_workers=10) as pool:
+            results = list(pool.map(scan_symbol, assets))
         return {
             "mode": "read_only",
             "trading_mode": "paper",
             "news_included": False,
             "timeframe": timeframe,
+            "universe_count": len(all_assets),
+            "screened_count": len(assets),
             "symbols": results,
         }
     except ValueError as exc:
