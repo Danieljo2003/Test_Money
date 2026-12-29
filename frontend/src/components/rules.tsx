@@ -2,6 +2,8 @@ import type { Mode, Protection } from "@/lib/api";
 
 const TITLES: Record<Mode, string> = {
   trend: "Tendencia",
+  test1: "Test 1",
+  test2: "Test 2",
   long_short: "Sube o baja",
   candles: "Velas",
   protected: "Protegido",
@@ -22,6 +24,34 @@ const RULES: Record<Exclude<Mode, "protected">, Rule[]> = {
     {
       title: "Deja de comprar",
       text: "si pierde 3% en el día, 6% en la semana o 25% desde su punto más alto.",
+    },
+  ],
+  test1: [
+    {
+      title: "Compra",
+      text: "usa exactamente las mismas entradas de ruptura que Tendencia.",
+    },
+    {
+      title: "Vende",
+      text: "toda la posición al llegar a +1% o al caer a -1% desde la entrada. El stop queda en Alpaca; el objetivo necesita el bot encendido.",
+    },
+    {
+      title: "Posiciones abiertas",
+      text: "al seleccionar el perfil en pausa, aplica estos niveles a las posiciones largas de ruptura que el bot ya gestiona; al iniciar, actualiza sus stops.",
+    },
+  ],
+  test2: [
+    {
+      title: "Compra",
+      text: "usa exactamente las mismas entradas de ruptura que Tendencia.",
+    },
+    {
+      title: "Protege",
+      text: "mantiene un stop inicial de -1%. Al llegar a +1%, lo sigue a 0.5% debajo del máximo registrado y vende si el precio retrocede hasta ese nivel.",
+    },
+    {
+      title: "Vigilancia",
+      text: "el stop actualizado queda en Alpaca; el trailing solo se actualiza mientras el bot está encendido. Se aplica también a posiciones largas de ruptura que ya gestiona.",
     },
   ],
   long_short: [
@@ -99,6 +129,10 @@ const SIMULATION = [
 
 const WARNINGS: Record<Mode, string> = {
   trend: "",
+  test1:
+    " Test 1 aún no tiene backtest ni evidencia de rentabilidad. El objetivo se vigila con el backend encendido; Paper no garantiza resultados equivalentes en real.",
+  test2:
+    " Test 2 aún no tiene backtest ni evidencia de rentabilidad. El trailing deja de avanzar si el backend se apaga; el último stop confirmado permanece en Alpaca.",
   long_short:
     " Este modo pierde en la simulación: úsalo para ver operaciones más seguido, no para ganar más.",
   candles:
@@ -122,7 +156,11 @@ export function Rules({ mode, protection }: { mode: Mode; protection?: Protectio
           </li>
         ))}
       </ul>
-      <h3>Simulación de 2024 a 2026</h3>
+      <h3>
+        {mode === "test1" || mode === "test2"
+          ? "Referencia Tendencia (los perfiles Test no están simulados)"
+          : "Simulación de 2024 a 2026"}
+      </h3>
       <div className="table-scroll">
         <table>
           <thead>

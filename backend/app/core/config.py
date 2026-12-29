@@ -49,7 +49,7 @@ class Settings(BaseSettings):
     )
     # Tendencia cripto en velas de 4 horas.
     crypto_entries_enabled: bool = Field(
-        default=False,
+        default=True,
         validation_alias="CRYPTO_ENTRIES_ENABLED",
     )
     # La señal original de 5 minutos no mostró ventaja después de costos.

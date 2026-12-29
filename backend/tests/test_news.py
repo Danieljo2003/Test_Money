@@ -66,6 +66,16 @@ def test_alpaca_news_client_filters_future_articles(mocker):
     mock_trading_client.return_value._base_url = SimpleNamespace(
         value="https://paper-api.alpaca.markets"
     )
+    mock_trading_client.return_value.get_all_assets.return_value = [
+        SimpleNamespace(
+            symbol="SPY",
+            name="SPY",
+            exchange="NYSE",
+            tradable=True,
+            shortable=True,
+            easy_to_borrow=True,
+        )
+    ]
     mocker.patch(
         "app.brokers.alpaca.client.StockHistoricalDataClient",
         autospec=True,

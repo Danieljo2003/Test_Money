@@ -32,6 +32,44 @@ def patch_paper_trading_client(mocker):
     mock_client.return_value._base_url = SimpleNamespace(
         value="https://paper-api.alpaca.markets"
     )
+
+    def assets_for_request(request):
+        if request.asset_class.value == "crypto":
+            symbols = ("BTC/USD",)
+            return [
+                SimpleNamespace(
+                    symbol=symbol,
+                    name=symbol,
+                    tradable=True,
+                    min_trade_increment="0.000000001",
+                    min_order_size="0.00002",
+                    price_increment="0.01",
+                )
+                for symbol in symbols
+            ]
+        return [
+            SimpleNamespace(
+                symbol=symbol,
+                name=symbol,
+                exchange="NYSE",
+                tradable=True,
+                shortable=True,
+                easy_to_borrow=True,
+            )
+            for symbol in (
+                "SPY",
+                "QQQ",
+                "NVDA",
+                "AMD",
+                "MSFT",
+                "AAPL",
+                "AMZN",
+                "META",
+                "GOOGL",
+            )
+        ]
+
+    mock_client.return_value.get_all_assets.side_effect = assets_for_request
     return mock_client
 
 
@@ -180,9 +218,9 @@ def test_latest_stock_trade_accepts_sdk_mapping_response(mocker):
     }
 
 
-def test_crypto_assets_are_limited_to_the_read_only_scanner_universe(mocker):
+def test_crypto_assets_include_all_tradable_spot_pairs(mocker):
     mock_trading_client = patch_paper_trading_client(mocker)
-    mock_trading_client.return_value.get_all_assets.return_value = [
+    mock_trading_client.return_value.get_all_assets.side_effect = lambda request: [
         SimpleNamespace(
             symbol="BTC/USD",
             name="BTC/USD pair",
@@ -203,9 +241,61 @@ def test_crypto_assets_are_limited_to_the_read_only_scanner_universe(mocker):
 
     request = mock_trading_client.return_value.get_all_assets.call_args.args[0]
     assert request.asset_class.value == "crypto"
-    assert [asset["symbol"] for asset in assets] == ["BTC/USD"]
+    assert [asset["symbol"] for asset in assets] == ["BTC/USD", "DOGE/USD"]
     assert assets[0]["min_trade_increment"] == 0.000000001
     assert assets[0]["min_order_size"] == 0.00002
+
+
+def test_equity_catalog_includes_dynamic_tradable_symbols(mocker):
+    mock_trading_client = patch_paper_trading_client(mocker)
+    mock_trading_client.return_value.get_all_assets.side_effect = lambda request: [
+        SimpleNamespace(
+            symbol="TSLA",
+            name="Tesla",
+            exchange="NASDAQ",
+            tradable=True,
+            shortable=True,
+            easy_to_borrow=True,
+        ),
+        SimpleNamespace(
+            symbol="HALTED",
+            name="Halted",
+            exchange="NASDAQ",
+            tradable=False,
+            shortable=False,
+            easy_to_borrow=False,
+        ),
+    ]
+
+    assets = AlpacaPaperClient(valid_settings()).get_initial_assets()
+
+    assert [asset["symbol"] for asset in assets] == ["TSLA"]
+    request = mock_trading_client.return_value.get_all_assets.call_args.args[0]
+    assert request.asset_class.value == "us_equity"
+
+
+def test_equity_candidates_rank_all_assets_by_dollar_volume(mocker):
+    patch_paper_trading_client(mocker)
+    mock_data_client = mocker.patch(
+        "app.brokers.alpaca.client.StockHistoricalDataClient",
+        autospec=True,
+    )
+    mock_data_client.return_value.get_stock_snapshot.return_value = {
+        "SPY": SimpleNamespace(
+            previous_daily_bar=SimpleNamespace(close=100, volume=10)
+        ),
+        "QQQ": SimpleNamespace(
+            previous_daily_bar=SimpleNamespace(close=100, volume=50)
+        ),
+    }
+
+    candidates = AlpacaPaperClient(valid_settings()).get_liquid_equity_assets(
+        limit=1
+    )
+
+    assert [asset["symbol"] for asset in candidates] == ["QQQ"]
+    request = mock_data_client.return_value.get_stock_snapshot.call_args.args[0]
+    assert len(request.symbol_or_symbols) <= 100
 
 
 def test_crypto_historical_bars_use_us_feed_and_reject_unapproved_pairs(mocker):
@@ -241,7 +331,7 @@ def test_crypto_historical_bars_use_us_feed_and_reject_unapproved_pairs(mocker):
     assert feed.value == "us"
     assert result["feed"] == "us"
     assert result["bars"][0]["close"] == 90_500
-    with pytest.raises(ValueError, match="no permitido"):
+    with pytest.raises(ValueError, match="no negociable"):
         client.get_crypto_historical_bars("DOGE/USD")
     mock_crypto_client.return_value.get_crypto_bars.assert_called_once()
 
@@ -274,7 +364,7 @@ def test_crypto_latest_trade_uses_us_feed_and_validates_pair(mocker):
         "price": 90_500,
         "timestamp": timestamp.isoformat(),
     }
-    with pytest.raises(ValueError, match="no permitido"):
+    with pytest.raises(ValueError, match="no negociable"):
         client.get_crypto_latest_trade("DOGE/USD")
 
 
@@ -507,6 +597,47 @@ def test_positions_api_returns_paper_positions(mocker, authenticated_api_headers
     }
 
 
+def test_equity_scanner_reports_full_universe_and_screened_candidates(
+    mocker,
+    authenticated_api_headers,
+):
+    mock_client = mocker.patch("app.main.AlpacaPaperClient")
+    mock_client.return_value.get_initial_assets.return_value = [
+        {"symbol": "SPY"},
+        {"symbol": "TSLA"},
+        {"symbol": "AAPL"},
+    ]
+    mock_client.return_value.get_liquid_equity_assets.return_value = [
+        {"symbol": "TSLA"}
+    ]
+    mock_client.return_value.get_market_clock.return_value = {
+        "is_open": False,
+        "next_open": "2026-12-24T14:30:00+00:00",
+        "next_close": "2026-12-24T21:00:00+00:00",
+    }
+    mocker.patch("app.main._scan_symbol", return_value={"symbol": "TSLA"})
+    mocker.patch("app.main._scan_cache", None)
+
+    async def get_response():
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(
+            transport=transport,
+            base_url="http://test",
+            headers=authenticated_api_headers,
+        ) as client:
+            return await client.get("/api/scan/5min?mode=trend")
+
+    response = asyncio.run(get_response())
+
+    assert response.status_code == 200
+    assert response.json()["universe_count"] == 3
+    assert response.json()["screened_count"] == 1
+    assert [item["symbol"] for item in response.json()["symbols"]] == ["TSLA"]
+    mock_client.return_value.get_liquid_equity_assets.assert_called_once_with(
+        limit=100
+    )
+
+
 def test_crypto_scanner_api_returns_read_only_signals(
     mocker,
     authenticated_api_headers,
@@ -516,6 +647,9 @@ def test_crypto_scanner_api_returns_read_only_signals(
         {"symbol": symbol, "tradable": True}
         for symbol in ("BTC/USD", "ETH/USD", "SOL/USD")
     ]
+    mock_client.return_value.get_liquid_crypto_assets.return_value = (
+        mock_client.return_value.get_crypto_assets.return_value
+    )
     latest_hour = datetime.now(timezone.utc).replace(
         minute=0,
         second=0,
@@ -559,6 +693,8 @@ def test_crypto_scanner_api_returns_read_only_signals(
     assert response.status_code == 200
     assert response.json()["mode"] == "read_only"
     assert response.json()["news_included"] is False
+    assert response.json()["universe_count"] == 3
+    assert response.json()["screened_count"] == 3
     assert len(response.json()["symbols"]) == 3
     assert response.json()["symbols"][0]["failed_conditions"] == ["adx_confirmed"]
     assert response.json()["symbols"][0]["timeframe"] == "4Hour"
@@ -796,7 +932,7 @@ def test_equity_stop_order_is_a_gtc_sell(mocker):
     assert request.side.value == "sell"
     assert request.time_in_force.value == "gtc"
     assert request.stop_price == 95.12
-    with pytest.raises(ValueError, match="no permitido"):
+    with pytest.raises(ValueError, match="no negociable"):
         client.submit_equity_stop_order(
             symbol="TSLA", quantity=1, stop_price=1, client_order_id="x"
         )

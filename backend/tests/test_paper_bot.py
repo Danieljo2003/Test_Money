@@ -10,17 +10,19 @@ from pydantic import ValidationError
 
 from app.brokers.alpaca.client import AlpacaConnectionError
 from app.brokers.alpaca.paper_trading import (
+    EQUITY_BREAKOUT_RISK,
     INTRADAY_STRATEGIES,
     RISK_PER_TRADE_BY_LEVEL,
     PaperBotError,
     PaperTradingBot,
     PendingExit,
     RiskState,
+    WatchedPosition,
 )
 from app.core.config import Settings
 from app.database.base import Base
 from app.database.models import Order, RiskEvent, TradingSignal
-from app.main import AggressionLevelRequest
+from app.main import AggressionLevelRequest, PositionControlRequest
 from app.strategies.profit_protection import ProtectionRules
 
 
@@ -62,6 +64,12 @@ class FakePaperClient:
 
     def get_crypto_assets(self):
         return []
+
+    def get_liquid_equity_assets(self, limit=100):
+        return self.get_initial_assets()[:limit]
+
+    def get_liquid_crypto_assets(self, limit=100):
+        return self.get_crypto_assets()[:limit]
 
     def get_positions(self):
         return list(self.positions)
@@ -147,6 +155,7 @@ def create_test_bot(tmp_path):
         DATABASE_URL=database_url,
         TELEGRAM_BOT_TOKEN="",
         EQUITY_ENTRIES_ENABLED=False,
+        CRYPTO_ENTRIES_ENABLED=False,
     )
     return PaperTradingBot(settings, FakePaperClient())
 
@@ -248,6 +257,62 @@ def test_aggression_request_accepts_level_six_and_rejects_higher_levels():
         AggressionLevelRequest(aggression_level=7)
 
 
+def test_position_control_modes_persist_and_change_only_while_paused(tmp_path):
+    bot = create_test_bot(tmp_path)
+
+    async def run():
+        assert bot.status()["position_control_mode"] == "normal"
+        assert bot.status()["max_open_positions"] == 5
+
+        thirty = await bot.set_position_control_mode("thirty")
+        assert thirty["position_control_mode"] == "thirty"
+        assert thirty["max_open_positions"] == 30
+
+        bot._position_control_mode = "normal"
+        assert bot._position_limit(
+            normal_limit=5,
+            open_count=4,
+            candidate_count=12,
+        ) == 5
+        bot._position_control_mode = "thirty"
+        assert bot._position_limit(
+            normal_limit=5,
+            open_count=29,
+            candidate_count=12,
+        ) == 30
+
+        autonomous = await bot.set_position_control_mode("autonomous")
+        assert autonomous["position_control_mode"] == "autonomous"
+        assert autonomous["max_open_positions"] == 5
+        bot._position_control_mode = "autonomous"
+        assert bot._position_limit(
+            normal_limit=5,
+            open_count=8,
+            candidate_count=4,
+        ) == 12
+        assert bot._position_limit(
+            normal_limit=5,
+            open_count=29,
+            candidate_count=4,
+        ) == 30
+
+        persisted_bot = PaperTradingBot(bot._settings, FakePaperClient())
+        assert persisted_bot.status()["position_control_mode"] == "autonomous"
+        bot._armed.set()
+        with pytest.raises(PaperBotError, match="Pausa el bot"):
+            await bot.set_position_control_mode("thirty")
+        bot._armed.clear()
+        persisted_bot.close()
+
+    asyncio.run(run())
+    bot.close()
+
+
+def test_position_control_request_rejects_unknown_mode():
+    with pytest.raises(ValidationError):
+        PositionControlRequest(mode="unlimited")
+
+
 def hourly_bars(now: datetime, count: int = 220):
     last_start = now.replace(minute=0, second=0, microsecond=0) - timedelta(hours=1)
     first_start = last_start - timedelta(hours=count - 1)
@@ -311,6 +376,7 @@ def test_crypto_entry_uses_fractional_quantity_and_paper_market_order(tmp_path, 
 
 def test_crypto_cycle_runs_only_when_enabled(tmp_path):
     bot = create_test_bot(tmp_path)
+    bot._settings.crypto_entries_enabled = False
     bot._active_crypto_symbols = ("BTC/USD",)
     bot._armed.set()
 
@@ -389,6 +455,7 @@ def test_bot_adopts_and_closes_the_confirmed_spy_test_position(tmp_path, mocker)
 
 def test_crypto_position_is_closed_locally_when_stop_is_hit(tmp_path, mocker):
     bot = create_test_bot(tmp_path)
+    bot._active_crypto_symbols = ("BTC/USD",)
     client = bot._client
     now = datetime.now(timezone.utc)
     client.crypto_bars = hourly_bars(now)
@@ -500,6 +567,14 @@ def manage(bot, now):
 @pytest.fixture
 def held_btc(tmp_path, mocker):
     bot = create_test_bot(tmp_path)
+    bot._active_crypto_symbols = ("BTC/USD",)
+    bot._crypto_asset_specs = {
+        "BTC/USD": {
+            "min_trade_increment": 0.000000001,
+            "min_order_size": 0.00002,
+            "price_increment": 0.01,
+        }
+    }
     now = datetime.now(timezone.utc)
     bot._client.crypto_bars = hourly_bars(now)
     bot._client.crypto_latest_trade = {"price": 102.0, "timestamp": now.isoformat()}
@@ -723,6 +798,37 @@ def test_breakouts_buy_the_five_strongest_with_twenty_percent_each(breakout_bot)
         assert signal.take_profit is None
 
 
+def test_test1_breakout_orders_use_one_percent_target_and_stop(breakout_bot):
+    bot, _ = breakout_bot
+    bot._active_symbols = ("AAPL",)
+
+    bought = bot._process_equity_breakouts(
+        account=bot._client.get_account_snapshot(),
+        positions=[],
+        open_orders=[],
+        risk_state=RiskState(0.0, 100_000.0, False, 5),
+        now=datetime.now(timezone.utc),
+        exit_profile="test1",
+    )
+
+    assert bought == 1
+    assert bot._client.submitted_orders == []
+    assert bot._client.bracket_orders[0]["stop_loss"] == 99.99
+    assert bot._client.bracket_orders[0]["take_profit"] == 102.01
+    with Session(bot._engine) as session:
+        signal = session.query(TradingSignal).filter_by(symbol="AAPL").one()
+        signal.status = "managed_position"
+        assert float(signal.stop_loss) == 99.99
+        assert float(signal.take_profit) == 102.01
+        assert signal.rationale.endswith("[exit_profile:test1]")
+        session.commit()
+        assert signal.id == bot._active_signal(
+            "AAPL",
+            include_filled=True,
+        )["id"]
+    assert bot._active_signal("AAPL", include_filled=True)["broker_bracket"] is True
+
+
 @pytest.mark.parametrize("reason", ["disabled", "stale", "closed"])
 def test_breakouts_do_not_buy_outside_their_conditions(breakout_bot, reason):
     bot, load = breakout_bot
@@ -851,6 +957,38 @@ def test_sixth_breakout_waits_for_a_free_slot(breakout_bot):
 
     assert bought == 0
     load.assert_not_called()
+
+
+def test_thirty_position_mode_can_open_after_the_normal_five_slots(breakout_bot):
+    bot, _ = breakout_bot
+    held_symbols = ("AMD", "MSFT", "META", "AMZN", "GOOGL")
+    for symbol in held_symbols:
+        signal_id = add_signal(bot, symbol=symbol)
+        with Session(bot._engine) as session:
+            signal = session.get(TradingSignal, signal_id)
+            signal.rationale = "Ruptura de 5 minutos: prueba"
+            session.commit()
+    positions = [
+        {"symbol": symbol, "market_value": 1_000.0}
+        for symbol in held_symbols
+    ]
+
+    bot._armed.clear()
+    asyncio.run(bot.set_position_control_mode("thirty"))
+    bot._armed.set()
+    bought = bot._process_equity_breakouts(
+        account=bot._client.get_account_snapshot(),
+        positions=positions,
+        open_orders=[],
+        risk_state=RiskState(0.0, 100_000.0, False, 5),
+        now=datetime.now(timezone.utc),
+    )
+
+    assert bought == 1
+    assert bot._client.submitted_orders[0]["symbol"] == "AAPL"
+    risk_config = bot._risk_config_for_position_limit(EQUITY_BREAKOUT_RISK, 30)
+    assert risk_config.max_open_positions == 30
+    assert risk_config.max_asset_exposure == pytest.approx(1 / 30)
 
 
 @pytest.mark.parametrize(
@@ -996,6 +1134,121 @@ def test_mode_persists_and_only_changes_while_paused(tmp_path):
     bot.close()
 
 
+def test_test_mode_applies_profile_to_existing_managed_breakout_positions(tmp_path):
+    bot = create_test_bot(tmp_path)
+    bot._client.positions = [
+        {
+            "symbol": "AAPL",
+            "quantity": 10.0,
+            "side": "long",
+            "average_entry_price": 100.0,
+            "market_value": 1_000.0,
+        }
+    ]
+    signal_id = add_signal(bot, symbol="AAPL")
+    with Session(bot._engine) as session:
+        signal = session.get(TradingSignal, signal_id)
+        signal.rationale = "Ruptura de 5 minutos: test fixture"
+        session.commit()
+
+    result = asyncio.run(bot.set_mode("test1"))
+
+    with Session(bot._engine) as session:
+        signal = session.get(TradingSignal, signal_id)
+        assert signal.rationale.endswith("[exit_profile:test1]")
+        assert float(signal.stop_loss) == 99.0
+        assert float(signal.take_profit) == 101.0
+    assert result["mode"] == "test1"
+    assert "Aplicado a 1 posiciones" in result["last_decision"]
+    bot.close()
+
+
+@pytest.mark.parametrize(
+    ("profile", "price", "reason"),
+    [
+        ("test1", 101.01, "test_take_profit"),
+        ("test1", 98.99, "test_stop_loss"),
+    ],
+)
+def test_test1_closes_at_its_profit_target_or_loss_limit(
+    tmp_path,
+    profile,
+    price,
+    reason,
+):
+    bot = create_test_bot(tmp_path)
+    bot._armed.set()
+    now = datetime.now(timezone.utc)
+    signal_id = add_signal(bot, status="managed_position", symbol="AAPL")
+    with Session(bot._engine) as session:
+        signal = session.get(TradingSignal, signal_id)
+        signal.rationale = f"Ruptura de 5 minutos: fixture [exit_profile:{profile}]"
+        signal.entry_price = Decimal("100")
+        signal.stop_loss = Decimal("99")
+        signal.take_profit = Decimal("101")
+        session.commit()
+    bot._client.equity_latest_trade = {
+        "price": price,
+        "timestamp": now.isoformat(),
+    }
+
+    signal = bot._active_signal("AAPL", include_filled=True)
+    bot._manage_strategy_position(
+        position={
+            "symbol": "AAPL",
+            "quantity": 10.0,
+            "side": "long",
+            "average_entry_price": 100.0,
+            "market_value": price * 10,
+        },
+        signal=signal,
+        protective_orders=[],
+        now=now,
+    )
+
+    assert bot._client.submitted_orders[0]["side"] == "sell"
+    assert reason in bot.status()["last_decision"]
+    bot.close()
+
+
+def test_test2_moves_the_broker_stop_after_one_percent_profit(tmp_path):
+    bot = create_test_bot(tmp_path)
+    bot._armed.set()
+    now = datetime.now(timezone.utc)
+    signal_id = add_signal(bot, status="managed_position", symbol="AAPL")
+    with Session(bot._engine) as session:
+        signal = session.get(TradingSignal, signal_id)
+        signal.rationale = "Ruptura de 5 minutos: fixture [exit_profile:test2]"
+        signal.entry_price = Decimal("100")
+        signal.stop_loss = Decimal("99")
+        session.commit()
+    bot._watched["AAPL"] = WatchedPosition(now, best_result=15.0)
+    bot._client.equity_latest_trade = {
+        "price": 101.2,
+        "timestamp": now.isoformat(),
+    }
+
+    bot._manage_strategy_position(
+        position={
+            "symbol": "AAPL",
+            "quantity": 10.0,
+            "side": "long",
+            "average_entry_price": 100.0,
+            "market_value": 1_012.0,
+        },
+        signal=bot._active_signal("AAPL", include_filled=True),
+        protective_orders=[],
+        now=now,
+    )
+
+    assert bot._client.stop_orders[-1]["stop_price"] == 100.99
+    with Session(bot._engine) as session:
+        signal = session.get(TradingSignal, signal_id)
+        assert float(signal.stop_loss) == 100.99
+        assert signal.take_profit is None
+    bot.close()
+
+
 def test_intraday_mode_bets_on_both_sides_with_stop_and_target(intraday_bot, mocker):
     bot, _ = intraday_bot
     breakouts = mocker.patch.object(bot, "_process_equity_breakouts")
@@ -1110,6 +1363,18 @@ def test_closing_all_continues_after_one_failure(intraday_bot, mocker):
         }
         for symbol in ("AAPL", "ZZZZ", "MSFT")
     ]
+    submit_market_order = bot._client.submit_market_order
+
+    def submit_or_fail(**order):
+        if order["symbol"] == "ZZZZ":
+            raise AlpacaConnectionError("orden rechazada")
+        return submit_market_order(**order)
+
+    mocker.patch.object(
+        bot._client,
+        "submit_market_order",
+        side_effect=submit_or_fail,
+    )
 
     results = bot.close_positions(["AAPL", "ZZZZ", "MSFT", "AMD", "AAPL"])
 
@@ -1122,6 +1387,34 @@ def test_closing_all_continues_after_one_failure(intraday_bot, mocker):
     assert [
         (order["symbol"], order["side"]) for order in bot._client.submitted_orders
     ] == [("AAPL", "sell"), ("MSFT", "sell")]
+
+
+def test_manual_close_can_close_a_held_stock_outside_the_bot_universe(
+    tmp_path,
+    mocker,
+):
+    bot = create_test_bot(tmp_path)
+    bot._client.clock_open = True
+    bot._client.positions = [
+        {
+            "symbol": "NFLX",
+            "quantity": 50.0,
+            "side": "long",
+            "average_entry_price": 65.69,
+            "market_value": 3_284.5,
+        }
+    ]
+    bot._all_equity_symbols = frozenset({"SPY"})
+    mocker.patch("app.brokers.alpaca.paper_trading.time_module.sleep")
+
+    result = bot.close_positions(["NFLX"])[0]
+
+    assert result["ok"] is True
+    assert "orden de cierre enviada" in result["message"]
+    assert bot._client.submitted_orders[0]["symbol"] == "NFLX"
+    assert bot._client.submitted_orders[0]["side"] == "sell"
+    assert bot._client.submitted_orders[0]["quantity"] == 50.0
+    bot.close()
 
 
 def test_each_trade_is_announced_once_with_its_real_result(intraday_bot, mocker):

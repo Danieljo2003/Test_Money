@@ -3,11 +3,20 @@
 import { useState } from "react";
 import { ProtectionForm } from "@/components/protection-form";
 import { useQuestion } from "@/components/question";
-import { post, useNow, type BotStatus, type Mode, type Scan } from "@/lib/api";
+import {
+  post,
+  useNow,
+  type BotStatus,
+  type Mode,
+  type PositionControlMode,
+  type Scan,
+} from "@/lib/api";
 import { clockTime, moment, percent } from "@/lib/format";
 
 const MODES: { value: Mode; label: string }[] = [
   { value: "trend", label: "Tendencia" },
+  { value: "test1", label: "Test 1" },
+  { value: "test2", label: "Test 2" },
   { value: "long_short", label: "Sube o baja" },
   { value: "candles", label: "Velas" },
   { value: "protected", label: "Protegido" },
@@ -70,6 +79,11 @@ export function BotBar({
     });
   }
 
+  function togglePositionControl(mode: Exclude<PositionControlMode, "normal">) {
+    const nextMode = status?.position_control_mode === mode ? "normal" : mode;
+    void run("/api/bot/position-control", { mode: nextMode });
+  }
+
   const market = scan?.market;
   const usesRiskLevel = status?.crypto_trading_enabled || status?.equity_entries_enabled;
   return (
@@ -111,6 +125,23 @@ export function BotBar({
                 : "Revisa en cada vela"}
           </dd>
         </div>
+        <div>
+          <dt>Universo Alpaca</dt>
+          <dd>
+            {status?.equity_universe_count || status?.crypto_universe_count
+              ? `${status.equity_universe_count} acciones/ETF · ${status.crypto_universe_count} cripto`
+              : status
+                ? "Pendiente de carga"
+                : "—"}
+          </dd>
+          <dd className="muted">
+            {status?.equity_universe_count || status?.crypto_universe_count
+              ? `${status.symbols.length} acciones/ETF y ${status.crypto_symbols.length} cripto seleccionados por liquidez`
+              : status
+                ? "Se carga al iniciar Paper"
+                : ""}
+          </dd>
+        </div>
       </dl>
       <div className="mode">
         <span id="mode-label">Modo</span>
@@ -128,6 +159,40 @@ export function BotBar({
           ))}
         </div>
         <span>{status?.armed ? "Pausa el bot para cambiarlo" : "Se aplica al iniciar"}</span>
+      </div>
+      <div className="mode">
+        <span id="position-control-label">Límite de posiciones</span>
+        <div
+          className="segmented"
+          role="group"
+          aria-labelledby="position-control-label"
+        >
+          <button
+            type="button"
+            aria-pressed={status?.position_control_mode === "thirty"}
+            disabled={busy || !status || status.armed}
+            onClick={() => togglePositionControl("thirty")}
+          >
+            Hasta 30
+          </button>
+          <button
+            type="button"
+            aria-pressed={status?.position_control_mode === "autonomous"}
+            disabled={busy || !status || status.armed}
+            onClick={() => togglePositionControl("autonomous")}
+          >
+            Autónomo
+          </button>
+        </div>
+        <span>
+          {status?.armed
+            ? "Pausa el bot para cambiarlo"
+            : status?.position_control_mode === "thirty"
+              ? "Tope 30; el riesgo y la exposición siguen limitados"
+              : status?.position_control_mode === "autonomous"
+                ? `Ajusta el tope según señales y capacidad (5–${status.max_open_positions})`
+                : "Normal: conserva el comportamiento actual"}
+        </span>
       </div>
       <div className="bot-actions">
         {usesRiskLevel && (
