@@ -11,7 +11,7 @@ import {
   type PositionControlMode,
   type Scan,
 } from "@/lib/api";
-import { clockTime, moment, percent } from "@/lib/format";
+import { clockTime, moment, percent, signedMoney, tone } from "@/lib/format";
 
 const MODES: { value: Mode; label: string }[] = [
   { value: "trend", label: "Tendencia" },
@@ -68,7 +68,7 @@ export function BotBar({
   function askToStart() {
     ask({
       title: "Iniciar el bot en Paper",
-      body: `Modo ${MODES.find((item) => item.value === status?.mode)?.label}. Enviará órdenes con dinero simulado: hasta ${percent(status?.max_asset_exposure ?? 0.2)} de la cuenta por acción y ${status?.max_open_positions ?? 5} posiciones a la vez. Antes de seguir, confirma que nadie más tenga el bot corriendo con esta misma cuenta.`,
+      body: `${status?.strategy_comparison_enabled ? "Ejecutará en paralelo las estrategias disponibles" : `Modo ${MODES.find((item) => item.value === status?.mode)?.label}`}. Enviará órdenes con dinero simulado: hasta ${percent(status?.max_asset_exposure ?? 0.2)} de la cuenta por acción y ${status?.max_open_positions ?? 5} posiciones a la vez. Antes de seguir, confirma que nadie más tenga el bot corriendo con esta misma cuenta.`,
       confirm: "Iniciar Paper",
       action: async () => {
         if ("Notification" in window && Notification.permission === "default") {
@@ -105,6 +105,21 @@ export function BotBar({
               : market.is_open
                 ? `Cierra a las ${clockTime(market.next_close)}`
                 : `Abre el ${moment(market.next_open)}`}
+          </dd>
+        </div>
+        <div>
+          <dt>Agente local</dt>
+          <dd>
+            {status
+              ? status.paper_ai_agent_enabled
+                ? `Activado · ${status.ai_agent_model}`
+                : "Desactivado"
+              : "—"}
+          </dd>
+          <dd className="muted">
+            {status?.paper_ai_agent_enabled
+              ? "Si Ollama no responde, bloquea compras nuevas; stops siguen activos"
+              : "Actívalo solo tras instalar Ollama y un modelo local"}
           </dd>
         </div>
         <div>
@@ -194,6 +209,32 @@ export function BotBar({
                 : "Normal: conserva el comportamiento actual"}
         </span>
       </div>
+      <div className="mode">
+        <span id="strategy-comparison-label">Comparación de estrategias</span>
+        <div className="segmented" role="group" aria-labelledby="strategy-comparison-label">
+          <button
+            type="button"
+            aria-pressed={status?.strategy_comparison_enabled}
+            disabled={busy || !status || status.armed}
+            onClick={() =>
+              void run("/api/bot/strategy-comparison", {
+                enabled: !status?.strategy_comparison_enabled,
+              })
+            }
+          >
+            {status?.strategy_comparison_enabled
+              ? "Comparación activa"
+              : "Activar todos los modos"}
+          </button>
+        </div>
+        <span>
+          {status?.armed
+            ? "Pausa el bot para cambiarlo"
+            : status?.strategy_comparison_enabled
+              ? "Al iniciar, prueba cada estrategia en Paper; máximo 30 posiciones compartidas"
+              : "Al activarlo, las estrategias operan en paralelo solo en Paper"}
+        </span>
+      </div>
       <div className="bot-actions">
         {usesRiskLevel && (
           <label className="risk-level">
@@ -261,6 +302,45 @@ export function BotBar({
           </button>
         )}
       </div>
+      {status?.strategy_comparison_enabled && (
+        <div className="strategy-performance">
+          <h3>Resultados por estrategia · Paper</h3>
+          <div className="table-scroll">
+            <table>
+              <thead>
+                <tr>
+                  <th>Estrategia</th>
+                  <th>Abiertas</th>
+                  <th>Cerradas</th>
+                  <th>Ganadas</th>
+                  <th>Realizado</th>
+                  <th>No realizado</th>
+                  <th>Retorno</th>
+                </tr>
+              </thead>
+              <tbody>
+                {status.strategy_performance.map((item) => (
+                  <tr key={item.strategy_key}>
+                    <th scope="row">{item.label}</th>
+                    <td>{item.open_positions}</td>
+                    <td>{item.closed_trades}</td>
+                    <td>{item.winning_trades}</td>
+                    <td className={tone(item.realized_pl)}>{signedMoney(item.realized_pl)}</td>
+                    <td className={tone(item.unrealized_pl)}>
+                      {signedMoney(item.unrealized_pl)}
+                    </td>
+                    <td>{percent(item.return_percent / 100)}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+          <p>
+            La comparación no separa el saldo de Alpaca por estrategia. Si hay
+            operaciones opuestas en un mismo símbolo, sus salidas se administran localmente.
+          </p>
+        </div>
+      )}
       {status?.mode === "protected" && (
         <ProtectionForm
           // Al guardar llegan los números nuevos y el formulario empieza de cero.

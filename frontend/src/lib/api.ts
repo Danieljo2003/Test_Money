@@ -14,6 +14,16 @@ export type Mode =
   | "candles"
   | "protected";
 export type PositionControlMode = "normal" | "thirty" | "autonomous";
+export type StrategyPerformance = {
+  strategy_key: string;
+  label: string;
+  closed_trades: number;
+  winning_trades: number;
+  realized_pl: number;
+  unrealized_pl: number;
+  open_positions: number;
+  return_percent: number;
+};
 export type Protection = {
   max_loss: number;
   protect_from: number;
@@ -91,6 +101,10 @@ export type BotStatus = {
   equity_breakout_enabled: boolean;
   equity_universe_count: number;
   crypto_universe_count: number;
+  paper_ai_agent_enabled: boolean;
+  ai_agent_model: string;
+  strategy_comparison_enabled: boolean;
+  strategy_performance: StrategyPerformance[];
   symbols: string[];
   crypto_symbols: string[];
   max_open_positions: number;

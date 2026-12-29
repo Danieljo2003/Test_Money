@@ -183,6 +183,11 @@ class TradingSignal(Base):
         index=True,
     )
     strategy_id: Mapped[int | None] = mapped_column(ForeignKey("strategies.id"))
+    strategy_key: Mapped[str] = mapped_column(
+        String(32),
+        default="legacy",
+        server_default="legacy",
+    )
     symbol: Mapped[str] = mapped_column(String(24), index=True)
     direction: Mapped[str] = mapped_column(String(16))
     status: Mapped[str] = mapped_column(String(24), default="generated")
@@ -190,6 +195,7 @@ class TradingSignal(Base):
     entry_price: Mapped[Decimal | None] = mapped_column(Numeric(20, 8))
     stop_loss: Mapped[Decimal | None] = mapped_column(Numeric(20, 8))
     take_profit: Mapped[Decimal | None] = mapped_column(Numeric(20, 8))
+    last_price: Mapped[Decimal | None] = mapped_column(Numeric(20, 8))
     data_timestamp: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True),
@@ -254,6 +260,11 @@ class BotControl(Base):
         index=True,
     )
     emergency_stop: Mapped[bool] = mapped_column(Boolean, default=False)
+    strategy_comparison_enabled: Mapped[bool] = mapped_column(
+        Boolean,
+        default=False,
+        server_default="false",
+    )
     aggression_level: Mapped[int] = mapped_column(Integer, default=5, server_default="5")
     mode: Mapped[str] = mapped_column(String(24), default="trend", server_default="trend")
     position_control_mode: Mapped[str] = mapped_column(
@@ -286,6 +297,9 @@ class Order(Base):
     order_type: Mapped[str] = mapped_column(String(32))
     status: Mapped[str] = mapped_column(String(32), index=True)
     quantity: Mapped[Decimal] = mapped_column(Numeric(24, 12))
+    filled_quantity: Mapped[Decimal | None] = mapped_column(Numeric(24, 12))
+    filled_avg_price: Mapped[Decimal | None] = mapped_column(Numeric(20, 8))
+    filled_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     limit_price: Mapped[Decimal | None] = mapped_column(Numeric(20, 8))
     stop_price: Mapped[Decimal | None] = mapped_column(Numeric(20, 8))
     submitted_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))

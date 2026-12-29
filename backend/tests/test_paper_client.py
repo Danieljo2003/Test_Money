@@ -298,6 +298,34 @@ def test_equity_candidates_rank_all_assets_by_dollar_volume(mocker):
     assert len(request.symbol_or_symbols) <= 100
 
 
+def test_crypto_candidates_exclude_stablecoins_as_base_assets(mocker):
+    patch_paper_trading_client(mocker)
+    mock_crypto_client = mocker.patch(
+        "app.brokers.alpaca.client.CryptoHistoricalDataClient",
+        autospec=True,
+    )
+    client = AlpacaPaperClient(valid_settings())
+    client._crypto_assets = [
+        {"symbol": "BTC/USD", "tradable": True},
+        {"symbol": "USDC/USD", "tradable": True},
+        {"symbol": "USDT/USD", "tradable": True},
+    ]
+    client._crypto_assets_loaded_at = datetime.now(timezone.utc)
+    mock_crypto_client.return_value.get_crypto_snapshot.return_value = {
+        "BTC/USD": SimpleNamespace(
+            previous_daily_bar=SimpleNamespace(close=50_000, volume=100)
+        )
+    }
+
+    candidates = client.get_liquid_crypto_assets()
+
+    assert [asset["symbol"] for asset in candidates] == ["BTC/USD"]
+    request = (
+        mock_crypto_client.return_value.get_crypto_snapshot.call_args.args[0]
+    )
+    assert request.symbol_or_symbols == ["BTC/USD"]
+
+
 def test_crypto_historical_bars_use_us_feed_and_reject_unapproved_pairs(mocker):
     patch_paper_trading_client(mocker)
     mock_crypto_client = mocker.patch(
@@ -366,6 +394,41 @@ def test_crypto_latest_trade_uses_us_feed_and_validates_pair(mocker):
     }
     with pytest.raises(ValueError, match="no negociable"):
         client.get_crypto_latest_trade("DOGE/USD")
+
+
+def test_crypto_latest_quote_uses_us_feed_and_validates_pair(mocker):
+    patch_paper_trading_client(mocker)
+    mock_crypto_client = mocker.patch(
+        "app.brokers.alpaca.client.CryptoHistoricalDataClient",
+        autospec=True,
+    )
+    timestamp = datetime(2026, 12, 21, 15, tzinfo=timezone.utc)
+    mock_crypto_client.return_value.get_crypto_latest_quote.return_value = {
+        "BTC/USD": SimpleNamespace(
+            bid_price=90_000,
+            ask_price=90_100,
+            timestamp=timestamp,
+        )
+    }
+
+    client = AlpacaPaperClient(valid_settings())
+    quote = client.get_crypto_latest_quote("btc/usd")
+
+    request = (
+        mock_crypto_client.return_value.get_crypto_latest_quote.call_args.args[0]
+    )
+    feed = (
+        mock_crypto_client.return_value.get_crypto_latest_quote.call_args.kwargs[
+            "feed"
+        ]
+    )
+    assert request.symbol_or_symbols == "BTC/USD"
+    assert feed.value == "us"
+    assert quote == {
+        "bid_price": 90_000,
+        "ask_price": 90_100,
+        "timestamp": timestamp.isoformat(),
+    }
 
 
 def test_crypto_market_order_uses_fractional_quantity_and_gtc(mocker):

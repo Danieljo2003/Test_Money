@@ -23,6 +23,7 @@ from app.core.config import Settings
 from app.database.base import Base
 from app.database.models import Order, RiskEvent, TradingSignal
 from app.main import AggressionLevelRequest, PositionControlRequest
+from app.services.ollama_trading_agent import OllamaAgentError, TradingDecision
 from app.strategies.profit_protection import ProtectionRules
 
 
@@ -33,6 +34,7 @@ class FakePaperClient:
         self.crypto_bars = []
         self.equity_bars = []
         self.crypto_latest_trade = None
+        self.crypto_latest_quote = None
         self.equity_latest_trade = None
         self.open_orders = []
         self.positions = []
@@ -126,6 +128,9 @@ class FakePaperClient:
 
     def get_crypto_latest_trade(self, symbol):
         return self.crypto_latest_trade
+
+    def get_crypto_latest_quote(self, symbol):
+        return self.crypto_latest_quote
 
     def get_latest_trade(self, symbol):
         return self.equity_latest_trade
@@ -313,6 +318,116 @@ def test_position_control_request_rejects_unknown_mode():
         PositionControlRequest(mode="unlimited")
 
 
+def test_strategy_comparison_runs_each_enabled_strategy_in_parallel(tmp_path, mocker):
+    bot = create_test_bot(tmp_path)
+    bot._active_symbols = ("AAPL",)
+    bot._active_crypto_symbols = ("BTC/USD",)
+    bot._client.clock_open = True
+    bot._settings.crypto_entries_enabled = True
+    bot._settings.equity_breakout_enabled = True
+    bot._persist_strategy_comparison(True)
+    bot._armed.set()
+    mocker.patch.object(bot, "_manage_open_positions")
+    mocker.patch.object(bot, "_manage_comparison_positions")
+    intraday = mocker.patch.object(bot, "_process_intraday_entries", return_value=0)
+    breakouts = mocker.patch.object(bot, "_process_equity_breakouts", return_value=0)
+    crypto = mocker.patch.object(bot, "_process_crypto_symbol")
+
+    bot._run_cycle()
+
+    assert {call.kwargs["strategy_key"] for call in intraday.call_args_list} == {
+        "long_short",
+        "candles",
+        "protected",
+    }
+    assert {call.kwargs["exit_profile"] for call in breakouts.call_args_list} == {
+        "trend",
+        "test1",
+        "test2",
+    }
+    assert crypto.call_args.kwargs["allow_shared_symbols"] is True
+    bot.close()
+
+
+def test_comparison_registers_same_symbol_as_separate_strategy_signals(tmp_path):
+    bot = create_test_bot(tmp_path)
+    bar_time = datetime.now(timezone.utc)
+    for strategy_key, order_id in (("trend", "trend-order"), ("test1", "test1-order")):
+        assert bot._register_order(
+            client_order_id=order_id,
+            symbol="AAPL",
+            side="long",
+            quantity=1,
+            entry=100,
+            stop=99,
+            target=101,
+            bar_timestamp=bar_time,
+            rationale="test signal",
+            strategy_key=strategy_key,
+        )
+
+    with Session(bot._engine) as session:
+        signals = session.query(TradingSignal).order_by(TradingSignal.id).all()
+        assert [(signal.symbol, signal.strategy_key) for signal in signals] == [
+            ("AAPL", "trend"),
+            ("AAPL", "test1"),
+        ]
+    bot.close()
+
+
+def test_comparison_metrics_attribute_realized_profit_to_strategy(tmp_path):
+    bot = create_test_bot(tmp_path)
+    bar_time = datetime.now(timezone.utc)
+    for strategy_key, direction, exit_price in (
+        ("trend", "long", 110),
+        ("long_short", "short", 90),
+    ):
+        client_order_id = f"{strategy_key}-entry"
+        bot._register_order(
+            client_order_id=client_order_id,
+            symbol="AAPL",
+            side=direction,
+            quantity=2,
+            entry=100,
+            stop=95 if direction == "long" else 105,
+            target=None,
+            bar_timestamp=bar_time,
+            rationale="comparison test",
+            order_type="crypto_market",
+            strategy_key=strategy_key,
+        )
+        with Session(bot._engine) as session:
+            entry = session.query(Order).filter_by(client_order_id=client_order_id).one()
+            entry.status = "filled"
+            entry.filled_quantity = Decimal("2")
+            entry.filled_avg_price = Decimal("100")
+            session.add(
+                Order(
+                    trading_account_id=bot._trading_account_id,
+                    signal_id=entry.signal_id,
+                    client_order_id=f"{strategy_key}-exit",
+                    symbol="AAPL",
+                    side="sell" if direction == "long" else "buy",
+                    order_type="crypto_market_exit",
+                    status="filled",
+                    quantity=Decimal("2"),
+                    filled_quantity=Decimal("2"),
+                    filled_avg_price=Decimal(str(exit_price)),
+                    submitted_at=bar_time,
+                )
+            )
+            session.commit()
+
+    performance = {
+        item["strategy_key"]: item for item in bot._strategy_performance()
+    }
+    assert performance["trend"]["realized_pl"] == pytest.approx(20)
+    assert performance["long_short"]["realized_pl"] == pytest.approx(20)
+    assert performance["trend"]["winning_trades"] == 1
+    assert performance["long_short"]["winning_trades"] == 1
+    bot.close()
+
+
 def hourly_bars(now: datetime, count: int = 220):
     last_start = now.replace(minute=0, second=0, microsecond=0) - timedelta(hours=1)
     first_start = last_start - timedelta(hours=count - 1)
@@ -371,6 +486,96 @@ def test_crypto_entry_uses_fractional_quantity_and_paper_market_order(tmp_path, 
         order = session.query(Order).filter_by(symbol="BTC/USD").one()
         assert order.order_type == "crypto_market"
         assert float(order.quantity) == pytest.approx(submitted["quantity"])
+    bot.close()
+
+
+def test_crypto_entry_uses_fresh_quote_when_latest_trade_is_stale(tmp_path, mocker):
+    bot = create_test_bot(tmp_path)
+    client = bot._client
+    now = datetime.now(timezone.utc)
+    client.crypto_bars = hourly_bars(now)
+    client.crypto_latest_trade = {
+        "price": 70.0,
+        "timestamp": (now - timedelta(minutes=5)).isoformat(),
+    }
+    client.crypto_latest_quote = {
+        "bid_price": 73.50,
+        "ask_price": 73.60,
+        "timestamp": now.isoformat(),
+    }
+    bot._crypto_asset_specs = {
+        "BTC/USD": {
+            "min_trade_increment": 0.0001,
+            "min_order_size": 0.0001,
+        }
+    }
+    bot._armed.set()
+    mocker.patch(
+        "app.brokers.alpaca.paper_trading.generate_crypto_trend_signal",
+        return_value={
+            "direction": "long",
+            "reason": "Señal alcista de prueba.",
+            "entry_price": 73.5,
+            "stop_loss": 70.5,
+            "take_profit": None,
+        },
+    )
+
+    bot._process_crypto_symbol(
+        "BTC/USD",
+        account=client.get_account_snapshot(),
+        positions=[],
+        open_orders=[],
+        risk_state=RiskState(0, 100_000, False, 5),
+        now=now,
+    )
+
+    assert len(client.submitted_orders) == 1
+    assert client.submitted_orders[0]["side"] == "buy"
+    bot.close()
+
+
+def test_crypto_entry_rejects_wide_fallback_quote(tmp_path, mocker):
+    bot = create_test_bot(tmp_path)
+    client = bot._client
+    now = datetime.now(timezone.utc)
+    client.crypto_latest_trade = {
+        "price": 70.0,
+        "timestamp": (now - timedelta(minutes=5)).isoformat(),
+    }
+    client.crypto_latest_quote = {
+        "bid_price": 70.0,
+        "ask_price": 71.0,
+        "timestamp": now.isoformat(),
+    }
+    bot._crypto_asset_specs = {"BTC/USD": {}}
+    bot._armed.set()
+    load_signal = mocker.patch.object(
+        bot,
+        "_load_crypto_signal",
+        return_value=(
+            {
+                "direction": "long",
+                "reason": "Señal alcista de prueba.",
+                "entry_price": 73.5,
+                "stop_loss": 70.5,
+            },
+            now - timedelta(hours=4),
+        ),
+    )
+
+    bot._process_crypto_symbol(
+        "BTC/USD",
+        account=client.get_account_snapshot(),
+        positions=[],
+        open_orders=[],
+        risk_state=RiskState(0, 100_000, False, 5),
+        now=now,
+    )
+
+    assert client.submitted_orders == []
+    assert "spread cripto" in bot.status()["last_decision"]
+    load_signal.assert_called_once()
     bot.close()
 
 
@@ -533,12 +738,18 @@ def add_signal(bot, status="managed_position", symbol="BTC/USD"):
 
 def add_order(bot, signal_id, order_type, status, age=timedelta(0)):
     with Session(bot._engine) as session:
+        signal = session.get(TradingSignal, signal_id)
+        assert signal is not None
+        entry_side = "buy" if signal.direction == "long" else "sell"
+        side = (
+            "sell" if entry_side == "buy" else "buy"
+        ) if order_type in {"crypto_market_exit", "crypto_stop_limit"} else entry_side
         order = Order(
             trading_account_id=bot._trading_account_id,
             signal_id=signal_id,
             client_order_id=f"{order_type}-{status}-{signal_id}",
             symbol="BTC/USD",
-            side="buy",
+            side=side,
             order_type=order_type,
             status=status,
             quantity=Decimal("1"),
@@ -1208,6 +1419,143 @@ def test_test1_closes_at_its_profit_target_or_loss_limit(
 
     assert bot._client.submitted_orders[0]["side"] == "sell"
     assert reason in bot.status()["last_decision"]
+    bot.close()
+
+
+def test_enabled_ai_blocks_entry_when_local_agent_is_unavailable(tmp_path, mocker):
+    bot = create_test_bot(tmp_path)
+    bot._settings.paper_ai_agent_enabled = True
+    mocker.patch.object(
+        bot._ai_agent,
+        "review_entry",
+        side_effect=OllamaAgentError("Ollama offline"),
+    )
+
+    approved = bot._ai_approve_entry(
+        symbol="AAPL",
+        strategy="equity_breakout",
+        direction="long",
+        signal_reason="Ruptura técnica confirmada.",
+        entry=100.0,
+        stop=95.0,
+        target=None,
+        risk={
+            "allowed": True,
+            "notional": 1_000.0,
+            "quantity": 10,
+            "reason": "Validada",
+        },
+    )
+
+    assert approved is False
+    assert "Ollama offline" in bot.status()["last_decision"]
+    bot.close()
+
+
+def test_ai_early_exit_cancels_broker_bracket_before_selling(tmp_path, mocker):
+    bot = create_test_bot(tmp_path)
+    bot._settings.paper_ai_agent_enabled = True
+    bot._armed.set()
+    now = datetime.now(timezone.utc)
+    signal_id = add_signal(bot, status="managed_position", symbol="AAPL")
+    with Session(bot._engine) as session:
+        signal = session.get(TradingSignal, signal_id)
+        signal.rationale = "Ruptura [exit_profile:test1]"
+        signal.entry_price = Decimal("100")
+        signal.stop_loss = Decimal("99")
+        signal.take_profit = Decimal("101")
+        session.add(
+            Order(
+                trading_account_id=bot._trading_account_id,
+                signal_id=signal_id,
+                client_order_id="bracket-entry",
+                broker_order_id="bracket-1",
+                symbol="AAPL",
+                side="buy",
+                order_type="equity_test1_bracket",
+                status="filled",
+                quantity=Decimal("10"),
+                submitted_at=now,
+            )
+        )
+        session.commit()
+    assert bot._active_signal("AAPL", include_filled=False)["broker_bracket"] is True
+    bot._client.positions = [
+        {
+            "symbol": "AAPL",
+            "quantity": 10.0,
+            "side": "long",
+            "market_value": 1_000.0,
+        }
+    ]
+    bot._client.equity_latest_trade = {
+        "price": 100.2,
+        "timestamp": now.isoformat(),
+    }
+    review_position = mocker.patch.object(
+        bot._ai_agent,
+        "review_position",
+        return_value=TradingDecision(
+            action="sell",
+            reason="Señal deteriorada",
+            confidence=0.9,
+        ),
+    )
+
+    bot._manage_open_positions(
+        positions=bot._client.get_positions(),
+        open_orders=[],
+        broker_orders=[],
+        market_open=True,
+        now=now,
+    )
+
+    review_position.assert_called_once()
+    assert bot._client.canceled_brackets == ["bracket-1"]
+    assert bot._client.submitted_orders[0]["side"] == "sell"
+    assert "ai_early_exit" in bot.status()["last_decision"]
+    bot.close()
+
+
+def test_deterministic_test_stop_precedes_ai_review(tmp_path, mocker):
+    bot = create_test_bot(tmp_path)
+    bot._settings.paper_ai_agent_enabled = True
+    bot._armed.set()
+    now = datetime.now(timezone.utc)
+    signal_id = add_signal(bot, status="managed_position", symbol="AAPL")
+    with Session(bot._engine) as session:
+        signal = session.get(TradingSignal, signal_id)
+        signal.rationale = "Ruptura [exit_profile:test2]"
+        signal.entry_price = Decimal("100")
+        signal.stop_loss = Decimal("99")
+        signal.take_profit = None
+        session.commit()
+    bot._client.equity_latest_trade = {
+        "price": 98.0,
+        "timestamp": now.isoformat(),
+    }
+    bot._watched["AAPL"] = WatchedPosition(now)
+    review_position = mocker.patch.object(
+        bot._ai_agent,
+        "review_position",
+        side_effect=AssertionError("hard stop must not wait for Ollama"),
+    )
+
+    bot._manage_strategy_position(
+        position={
+            "symbol": "AAPL",
+            "quantity": 10.0,
+            "side": "long",
+            "average_entry_price": 100.0,
+            "market_value": 980.0,
+        },
+        signal=bot._active_signal("AAPL", include_filled=True),
+        protective_orders=[],
+        now=now,
+    )
+
+    review_position.assert_not_called()
+    assert "test_stop_loss" in bot.status()["last_decision"]
     bot.close()
 
 

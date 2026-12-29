@@ -10,6 +10,7 @@ from alpaca.data.historical import CryptoHistoricalDataClient, NewsClient
 from alpaca.data.historical import StockHistoricalDataClient
 from alpaca.data.requests import (
     CryptoBarsRequest,
+    CryptoLatestQuoteRequest,
     CryptoLatestTradeRequest,
     CryptoSnapshotRequest,
 )
@@ -96,6 +97,9 @@ _CRYPTO_SYMBOL_ALIASES = {
     symbol.replace("/", ""): symbol for symbol in CRYPTO_SCANNER_SYMBOLS
 }
 _CRYPTO_QUOTES = ("USDT", "USDC", "USD", "BTC", "ETH", "EUR")
+_STABLECOIN_BASES = frozenset(
+    {"BUSD", "DAI", "FDUSD", "PYUSD", "TUSD", "USDC", "USDE", "USDP", "USDT"}
+)
 ASSET_CATALOG_CACHE_SECONDS = 60 * 60
 TIMEFRAMES = {
     "5Min": TimeFrame(5, TimeFrameUnit.Minute),
@@ -326,16 +330,45 @@ class AlpacaPaperClient:
             raise AlpacaConnectionError(
                 f"No fue posible reconciliar órdenes Paper: {type(exc).__name__}"
             ) from exc
-        return [
-            {
+        def serialize(order: Any, parent_order_id: str | None = None) -> dict[str, Any]:
+            side = getattr(order, "side", "")
+            return {
                 "id": str(order.id),
-                "client_order_id": str(order.client_order_id),
+                "client_order_id": (
+                    str(order.client_order_id)
+                    if getattr(order, "client_order_id", None)
+                    else None
+                ),
+                "parent_order_id": parent_order_id,
                 "symbol": normalize_symbol(str(order.symbol)),
                 "status": str(getattr(order.status, "value", order.status)),
+                "side": str(getattr(side, "value", side)),
+                "quantity": float(getattr(order, "qty", 0) or 0),
+                "filled_quantity": (
+                    float(order.filled_qty)
+                    if getattr(order, "filled_qty", None)
+                    else 0.0
+                ),
+                "filled_avg_price": (
+                    float(order.filled_avg_price)
+                    if getattr(order, "filled_avg_price", None)
+                    else None
+                ),
+                "filled_at": (
+                    order.filled_at.isoformat()
+                    if getattr(order, "filled_at", None)
+                    else None
+                ),
             }
-            for order in orders
-            if getattr(order, "client_order_id", None)
-        ]
+
+        result = []
+        for order in orders:
+            if not getattr(order, "client_order_id", None):
+                continue
+            result.append(serialize(order))
+            for leg in getattr(order, "legs", None) or []:
+                result.append(serialize(leg, str(order.id)))
+        return result
 
     def get_filled_orders(self, days: int = 30) -> list[dict[str, Any]]:
         """Compras y ventas ejecutadas, para el panel."""
@@ -895,7 +928,12 @@ class AlpacaPaperClient:
         """Rank active Alpaca spot pairs by previous-session dollar volume."""
         if not 1 <= limit <= 1000:
             raise ValueError("limit debe estar entre 1 y 1000")
-        assets = self.get_crypto_assets()
+        assets = [
+            asset
+            for asset in self.get_crypto_assets()
+            if normalize_symbol(asset["symbol"]).split("/", 1)[0]
+            not in _STABLECOIN_BASES
+        ]
         ranked: list[tuple[float, str, dict[str, Any]]] = []
         for offset in range(0, len(assets), 100):
             batch = assets[offset : offset + 100]
@@ -1014,4 +1052,29 @@ class AlpacaPaperClient:
                 f"Alpaca no devolvió último precio para {normalized_symbol}"
             )
         return {"price": float(trade.price), "timestamp": trade.timestamp.isoformat()}
+
+    def get_crypto_latest_quote(self, symbol: str) -> dict[str, Any]:
+        self.verify_paper_environment()
+        normalized_symbol = self._ensure_crypto_symbol(symbol.strip().upper())
+        request = CryptoLatestQuoteRequest(symbol_or_symbols=normalized_symbol)
+        try:
+            quote_set = self._crypto_data_client.get_crypto_latest_quote(
+                request,
+                feed=CryptoFeed.US,
+            )
+        except Exception as exc:
+            raise AlpacaConnectionError(
+                f"No fue posible consultar la cotización de "
+                f"{normalized_symbol}: {type(exc).__name__}"
+            ) from exc
+        quote = quote_set.get(normalized_symbol)
+        if quote is None:
+            raise AlpacaConnectionError(
+                f"Alpaca no devolvió cotización para {normalized_symbol}"
+            )
+        return {
+            "bid_price": float(quote.bid_price),
+            "ask_price": float(quote.ask_price),
+            "timestamp": quote.timestamp.isoformat(),
+        }
 

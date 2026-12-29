@@ -1,4 +1,7 @@
+import ipaddress
 from pathlib import Path
+from urllib.parse import urlparse
+
 from pydantic import Field, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
@@ -8,6 +11,7 @@ PAPER_API_URLS = {
     PAPER_API_BASE_URL,
     f"{PAPER_API_BASE_URL}/v2",
 }
+
 
 class Settings(BaseSettings):
 
@@ -56,6 +60,24 @@ class Settings(BaseSettings):
     equity_entries_enabled: bool = Field(
         default=False,
         validation_alias="EQUITY_ENTRIES_ENABLED",
+    )
+    paper_ai_agent_enabled: bool = Field(
+        default=False,
+        validation_alias="PAPER_AI_AGENT_ENABLED",
+    )
+    ollama_base_url: str = Field(
+        default="http://127.0.0.1:11434",
+        validation_alias="OLLAMA_BASE_URL",
+    )
+    ollama_model: str = Field(
+        default="qwen2.5:3b",
+        validation_alias="OLLAMA_MODEL",
+    )
+    ollama_timeout_seconds: float = Field(
+        default=15,
+        ge=1,
+        le=60,
+        validation_alias="OLLAMA_TIMEOUT_SECONDS",
     )
 
     # DATABASE
@@ -144,6 +166,31 @@ class Settings(BaseSettings):
 
         return normalized
 
+    @field_validator("ollama_base_url")
+    @classmethod
+    def validate_ollama_local_url(cls, value: str) -> str:
+        normalized = value.strip().rstrip("/")
+        parsed = urlparse(normalized)
+        hostname = (parsed.hostname or "").lower()
+        try:
+            is_loopback = hostname == "localhost" or ipaddress.ip_address(
+                hostname
+            ).is_loopback
+        except ValueError:
+            is_loopback = False
+        if (
+            parsed.scheme != "http"
+            or not is_loopback
+            or parsed.username
+            or parsed.password
+            or parsed.path
+            or parsed.query
+            or parsed.fragment
+        ):
+            raise ValueError(
+                "OLLAMA_BASE_URL debe apuntar por HTTP a localhost o loopback."
+            )
+        return normalized
 
     # MÉTODOS AUXILIARES
     def has_credentials(self) -> bool:

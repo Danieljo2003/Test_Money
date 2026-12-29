@@ -96,6 +96,9 @@ button.link { min-height: 0; padding: 0; border: 0; background: none; text-decor
 .bot-facts dd { font-weight: 600; }
 .bot-facts dd.muted { min-height: 18px; font-size: 12px; font-weight: 400; }
 .mode { display: grid; gap: 4px; color: var(--muted); font-size: 12px; }
+.strategy-performance { flex: 1 0 100%; min-width: 0; padding-top: 16px; border-top: 1px solid var(--line); }
+.strategy-performance h3 { margin-bottom: 12px; font-size: 15px; }
+.strategy-performance p { margin-top: 10px; color: var(--muted); font-size: 12px; }
 .protection { display: flex; flex: 1 0 100%; flex-wrap: wrap; align-items: end; gap: 14px 24px; padding-top: 16px; border-top: 1px solid var(--line); }
 .protection label { display: grid; gap: 4px; color: var(--muted); font-size: 12px; }
 .protection input { width: 110px; padding: 0 12px; cursor: text; }

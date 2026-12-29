@@ -170,6 +170,9 @@ PositionControlMode = Literal["normal", "thirty", "autonomous"]
 class PositionControlRequest(BaseModel):
     mode: PositionControlMode
 
+class StrategyComparisonRequest(BaseModel):
+    enabled: bool
+
 class ProtectionRequest(BaseModel):
     max_loss: float = Field(ge=20, le=1000)
     protect_from: float = Field(ge=20, le=1000)
@@ -465,6 +468,16 @@ async def set_bot_mode(request: Request, data: ModeRequest) -> dict:
 async def set_position_control(request: Request, data: PositionControlRequest) -> dict:
     try:
         return await get_paper_bot(request).set_position_control_mode(data.mode)
+    except (AlpacaConnectionError, PaperBotError, ValueError, SQLAlchemyError) as exc:
+        raise bot_http_error(exc) from exc
+
+@app.post("/api/bot/strategy-comparison")
+async def set_strategy_comparison(
+    request: Request,
+    data: StrategyComparisonRequest,
+) -> dict:
+    try:
+        return await get_paper_bot(request).set_strategy_comparison(data.enabled)
     except (AlpacaConnectionError, PaperBotError, ValueError, SQLAlchemyError) as exc:
         raise bot_http_error(exc) from exc
 
